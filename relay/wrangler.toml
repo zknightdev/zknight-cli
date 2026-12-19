@@ -1,0 +1,19 @@
+# The ZKnight Oblivious HTTP relay. Deploy with `npx wrangler deploy` from this folder.
+name = "zknight-relay"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+# Observability off: Cloudflare collects neither Workers Logs nor traces for this Worker, and the code writes nothing to a log.
+[observability]
+enabled = false
+
+# Per-address request limit, kept in Cloudflare's memory for the window only.
+[[ratelimits]]
+name = "LIMITER"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 600
+  period = 60

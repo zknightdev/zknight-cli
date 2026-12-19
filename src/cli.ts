@@ -1,0 +1,324 @@
+#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { API_ORIGIN, apiKey, loadConfig, proxySecret, relayUrl, saveConfig } from "./config.js";
+import { parseDirectory, valueNanos } from "./protocol/tokens.js";
+import { Payments, pendingValue, walletValue } from "./payments.js";
+import { Pricing } from "./pricing.js";
+import { nanosFromUsd, startProxy, unitsFromUsd } from "./proxy.js";
+import { home } from "./store.js";
+import { Transport, readJsonBody, readPins, sha256Hex, writePins } from "./transport.js";
+
+const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+
+const HELP = `zknight ${VERSION}: unlinkable credit tokens and an Oblivious HTTP proxy for the ZKnight API
+
+Usage
+  zknight login                     save an API key (read from stdin or typed, never echoed)
+  zknight logout                    forget the saved API key
+  zknight relay [url]               show or set the relay
+  zknight tokens buy --usd <n>      buy credit tokens with the API key's organization credits
+  zknight tokens balance            collect pending change and show what the wallet holds
+  zknight models                    list models and prices, through the relay
+  zknight proxy [--port 8787] [--pay tokens|key] [--max-usd 5]
+                                    serve the OpenAI and Anthropic APIs on 127.0.0.1
+  zknight env claude|opencode [--port 8787]
+                                    print the settings that point a tool at the proxy
+  zknight verify [--accept-keys] [--no-direct]
+                                    check the relay, the gateway's keys and the wallet
+
+Options
+  --relay <url>                     use another relay (or set ZKNIGHT_RELAY_URL)
+
+Files live in ${home()} (mode 600). Docs: https://docs.zknight.run
+`;
+
+const usd = (nanos: bigint) => `$${(Number(nanos) / 1e9).toFixed(4)}`;
+const out = (line = "") => process.stdout.write(`${line}\n`);
+const note = (line: string) => process.stderr.write(`${line}\n`);
+
+async function readSecret(prompt: string): Promise<string> {
+  const stdin = process.stdin;
+  if (!stdin.isTTY) {
+    let data = "";
+    for await (const chunk of stdin) data += String(chunk);
+    return data.trim();
+  }
+  process.stderr.write(prompt);
+  stdin.setRawMode(true);
+  stdin.resume();
+  stdin.setEncoding("utf8");
+  return new Promise((resolve, reject) => {
+    let value = "";
+    const stop = () => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      process.stderr.write("\n");
+    };
+    const onData = (chunk: string) => {
+      for (const char of chunk) {
+        if (char === "\r" || char === "\n") {
+          stop();
+          resolve(value.trim());
+          return;
+        }
+        if (char === "\u0003") {
+          stop();
+          reject(new Error("Cancelled."));
+          return;
+        }
+        value = char === "\u007f" || char === "\b" ? value.slice(0, -1) : value + char;
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
+function services(relayFlag?: string) {
+  return (async () => {
+    const config = await loadConfig();
+    const transport = new Transport(relayUrl(config, relayFlag));
+    return { config, transport, payments: new Payments(transport), pricing: new Pricing(transport) };
+  })();
+}
+
+async function login() {
+  const key = await readSecret("API key (zkn_...): ");
+  if (!/^zkn_[A-Za-z0-9]{20,}$/.test(key)) throw new Error("That does not look like a ZKnight API key (zkn_...).");
+  const config = await loadConfig();
+  await saveConfig({ ...config, apiKey: key });
+  out(`Saved in ${home()}/config.json (mode 600). Buy tokens with \`zknight tokens buy --usd 5\`.`);
+}
+
+async function buy(usdText: string | undefined, relayFlag?: string) {
+  if (!usdText) throw new Error("Say how much: `zknight tokens buy --usd 5`.");
+  const units = unitsFromUsd(usdText);
+  if (units < 1n || units > 10_000_000n) throw new Error("Buy between $0.0001 and $1000 at a time.");
+  const { config, payments } = await services(relayFlag);
+  const key = apiKey(config);
+  const resumed = await payments.resumePurchases(key);
+  if (resumed) note(`Finished an earlier purchase: ${usd(resumed)}.`);
+  const added = await payments.buy(key, units);
+  const wallet = await payments.wallet();
+  out(`Bought ${usd(added)} in credit tokens. Wallet: ${usd(walletValue(wallet))} in ${wallet.tokens.length} tokens.`);
+}
+
+async function balance(json: boolean, relayFlag?: string) {
+  const { config, payments } = await services(relayFlag);
+  if (config.apiKey || process.env.ZKNIGHT_API_KEY) await payments.resumePurchases(apiKey(config)).catch(() => 0n);
+  await payments.settleAll().catch(error => note(`Some change is still pending: ${error instanceof Error ? error.message : error}`));
+  const wallet = await payments.wallet();
+  const counts = new Map<number, number>();
+  for (const token of wallet.tokens) counts.set(token.denomination, (counts.get(token.denomination) ?? 0) + 1);
+  if (json) {
+    out(JSON.stringify({ usd: Number(walletValue(wallet)) / 1e9, tokens: wallet.tokens.length, pending_usd: Number(pendingValue(wallet)) / 1e9, pending_requests: wallet.payments.length }));
+    return;
+  }
+  out(`Wallet: ${usd(walletValue(wallet))} in ${wallet.tokens.length} tokens`);
+  for (const [denomination, count] of [...counts].sort((a, b) => b[0] - a[0])) out(`  ${count} x ${usd(valueNanos(denomination))}`);
+  if (wallet.payments.length) out(`Waiting for change: ${wallet.payments.length} request(s), ${usd(pendingValue(wallet))} brought`);
+}
+
+async function models(relayFlag?: string) {
+  const { transport } = await services(relayFlag);
+  const response = await transport.send({ method: "GET", path: "/v1/models", headers: [["accept", "application/json"]] });
+  const body = await readJsonBody(response);
+  if (response.status !== 200) throw new Error(`The gateway answered HTTP ${response.status}.`);
+  for (const model of (body.data as { id: string; type?: string; pricing?: { input?: number; output?: number } }[]) ?? []) {
+    const price = model.pricing ? `$${model.pricing.input ?? 0} in / $${model.pricing.output ?? 0} out per 1M tokens` : "";
+    out(`${model.id.padEnd(48)} ${(model.type ?? "").padEnd(10)} ${price}`);
+  }
+}
+
+function envLines(tool: string, port: number, secret: string): string[] {
+  const base = `http://127.0.0.1:${port}`;
+  if (tool === "claude") {
+    return [
+      `export ANTHROPIC_BASE_URL=${base}`,
+      `export ANTHROPIC_AUTH_TOKEN=${secret}`,
+      "# Pick models the gateway serves (see `zknight models`), for example:",
+      "export ANTHROPIC_MODEL=anthropic/claude-fable-5.2",
+      "export ANTHROPIC_DEFAULT_HAIKU_MODEL=anthropic/claude-haiku-4.5",
+      "# A smaller output cap means fewer tokens set aside per request; the change comes back either way.",
+      "export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192",
+    ];
+  }
+  if (tool === "opencode") {
+    const config = {
+      $schema: "https://opencode.ai/config.json",
+      providers: {
+        "zknight-relay": {
+          name: "ZKnight through the relay",
+          env: ["ZKNIGHT_PROXY_SECRET"],
+          package: "@opencode/ai/providers/openai-compatible",
+          settings: { baseURL: `${base}/v1` },
+          models: {
+            "claude-fable-5.2": { name: "Claude Fable 5.2", modelID: "anthropic/claude-fable-5.2", limit: { context: 200000, output: 8192 } },
+          },
+        },
+      },
+      model: "zknight-relay/claude-fable-5.2",
+    };
+    return [
+      "# 1. In the shell you start OpenCode from:",
+      `export ZKNIGHT_PROXY_SECRET=${secret}`,
+      "# 2. Merge this into opencode.json. Add models from `zknight models` the same way.",
+      JSON.stringify(config, null, 2),
+    ];
+  }
+  throw new Error("Choose claude or opencode.");
+}
+
+async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string }) {
+  const port = Number(flags.port ?? 8787);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("--port takes a port number.");
+  const pay = (flags.pay ?? "tokens") as "tokens" | "key";
+  if (pay !== "tokens" && pay !== "key") throw new Error("--pay takes tokens or key.");
+  const maxNanos = nanosFromUsd(flags["max-usd"] ?? "5");
+  const { config, transport, payments, pricing } = await services(flags.relay);
+  const secret = await proxySecret();
+  const key = pay === "key" ? apiKey(config) : undefined;
+  if (pay === "tokens") {
+    await payments.keys();
+    const wallet = await payments.wallet();
+    if (!wallet.tokens.length && !wallet.payments.length) note("The wallet is empty: buy tokens with `zknight tokens buy --usd 5` before sending requests.");
+  }
+  const running = await startProxy({
+    port, secret, transport, payments, pricing, pay, apiKey: key, maxNanos,
+    log: line => note(`${new Date().toISOString().slice(11, 19)} ${line}`),
+  });
+  out(`ZKnight proxy on ${running.url}`);
+  out(`Relay ${transport.relayUrl}; paying with ${pay === "tokens" ? "credit tokens (no API key in requests)" : "the API key, inside sealed requests"}.`);
+  out("");
+  out("Claude Code:");
+  for (const line of envLines("claude", running.port, secret)) out(`  ${line}`);
+  out("");
+  out("OpenCode: run `zknight env opencode` for the provider block.");
+  const stop = async () => {
+    note("Stopping: collecting change for requests still open...");
+    await running.close();
+    await running.idle();
+    process.exit(0);
+  };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
+}
+
+async function verify(flags: { "accept-keys"?: boolean; "no-direct"?: boolean; relay?: string }) {
+  const { transport, payments } = await services(flags.relay);
+  const relayKeys = await transport.keyConfig();
+  const relayDirectory = await (await fetch(`${transport.relayUrl}/token-keys`)).json();
+  const relayIds = parseDirectory(relayDirectory).map(key => Buffer.from(key.publicKey.id).toString("hex"));
+  const relayServer = (await fetch(`${transport.relayUrl}/ohttp-keys`)).headers.get("server") ?? "unknown";
+  const pins = await readPins();
+
+  out(`Relay     ${transport.relayUrl} (server: ${relayServer})`);
+  out(`Gateway   ${API_ORIGIN}`);
+  out("");
+  out("Oblivious HTTP key (RFC 9458, X25519 / HKDF-SHA256 / AES-128-GCM)");
+  out(`  through the relay  sha256 ${sha256Hex(relayKeys)}`);
+  let same = true;
+  if (!flags["no-direct"]) {
+    // One direct request to the gateway, to compare its keys with the relay's copy. It reveals only that this
+    // machine checked; add --no-direct to skip it.
+    const direct = await fetch(`${API_ORIGIN}/v1/ohttp/keys`);
+    const directKeys = new Uint8Array(await direct.arrayBuffer());
+    const directIds = parseDirectory(await (await fetch(`${API_ORIGIN}/v1/tokens/keys`)).json()).map(key => Buffer.from(key.publicKey.id).toString("hex"));
+    const keysMatch = sha256Hex(directKeys) === sha256Hex(relayKeys);
+    const idsMatch = directIds.join() === relayIds.join();
+    same = keysMatch && idsMatch;
+    out(`  from the gateway   sha256 ${sha256Hex(directKeys)} ${keysMatch ? "(same)" : "(DIFFERENT)"}  server: ${direct.headers.get("server") ?? "unknown"}`);
+    out(`Token issuer keys (RFC 9578 type 2): ${relayIds.length} denominations, relay and gateway ${idsMatch ? "agree" : "DISAGREE"}`);
+  } else {
+    out(`Token issuer keys (RFC 9578 type 2): ${relayIds.length} denominations`);
+  }
+  for (const [denomination, id] of relayIds.entries()) out(`  ${usd(valueNanos(denomination)).padStart(10)}  ${id}`);
+  const pinnedOk = (!pins.ohttpConfigSha256 || pins.ohttpConfigSha256 === sha256Hex(relayKeys)) && (!pins.issuerKeyIds || pins.issuerKeyIds.join() === relayIds.join());
+  out(`Pinned on this machine: ${pins.ohttpConfigSha256 ? (pinnedOk ? "same keys" : "DIFFERENT keys") : "nothing yet"}`);
+  if (flags["accept-keys"]) {
+    if (!same) throw new Error("Not pinning: the relay and the gateway disagree about the keys.");
+    await writePins({ ohttpConfigSha256: sha256Hex(relayKeys), issuerKeyIds: relayIds });
+    out("Pinned the current keys.");
+  }
+
+  const answer = await transport.send({ method: "GET", path: "/v1/models", headers: [] });
+  const listed = await readJsonBody(answer);
+  out(`Sealed request through the relay: GET /v1/models -> ${answer.status} (${Array.isArray(listed.data) ? listed.data.length : 0} models)`);
+  const wallet = await payments.wallet().catch(() => null);
+  if (wallet && pinnedOk) {
+    const invalid = await payments.invalidTokens();
+    out(`Wallet: ${wallet.tokens.length} tokens, ${usd(walletValue(wallet))}, ${invalid.length ? `${invalid.length} with a bad signature` : "every signature valid"}`);
+  }
+  out("");
+  out("What each side sees");
+  out("  Relay (Cloudflare): your address, when you send, and how big each sealed message is. Not the content.");
+  out("  Gateway (ZKnight): the request, from the relay's address. With tokens, no account: it checks the token");
+  out("  signature and spends it. It signed the token blinded, which is designed to keep it from linking the");
+  out("  token to the purchase.");
+  out("Limits: one team runs both the relay and the gateway on separate providers; timing and size can still");
+  out("correlate requests; the model provider sees each prompt. Details: https://docs.zknight.run/privacy/verify");
+}
+
+async function main(argv: string[]) {
+  const { values, positionals } = parseArgs({
+    args: argv,
+    allowPositionals: true,
+    strict: true,
+    options: {
+      relay: { type: "string" },
+      usd: { type: "string" },
+      port: { type: "string" },
+      pay: { type: "string" },
+      "max-usd": { type: "string" },
+      json: { type: "boolean" },
+      "accept-keys": { type: "boolean" },
+      "no-direct": { type: "boolean" },
+      help: { type: "boolean", short: "h" },
+      version: { type: "boolean", short: "v" },
+    },
+  });
+  const [command, sub] = positionals;
+  if (values.version) return out(VERSION);
+  if (values.help || !command || command === "help") return out(HELP);
+  switch (command) {
+    case "login":
+      return login();
+    case "logout": {
+      const config = await loadConfig();
+      delete config.apiKey;
+      await saveConfig(config);
+      return out("Forgot the API key.");
+    }
+    case "relay": {
+      const config = await loadConfig();
+      if (sub) {
+        await saveConfig({ ...config, relayUrl: relayUrl({}, sub) });
+        return out(`Relay set to ${relayUrl({}, sub)}.`);
+      }
+      return out(relayUrl(config, values.relay));
+    }
+    case "tokens":
+      if (sub === "buy") return buy(values.usd, values.relay);
+      if (sub === "balance") return balance(Boolean(values.json), values.relay);
+      throw new Error("Use `zknight tokens buy --usd <n>` or `zknight tokens balance`.");
+    case "models":
+      return models(values.relay);
+    case "proxy":
+      return proxy(values);
+    case "env": {
+      const port = Number(values.port ?? 8787);
+      for (const line of envLines(sub ?? "", port, await proxySecret())) out(line);
+      return;
+    }
+    case "verify":
+      return verify(values);
+    default:
+      throw new Error(`Unknown command ${command}. Run \`zknight help\`.`);
+  }
+}
+
+main(process.argv.slice(2)).catch(error => {
+  note(`zknight: ${error instanceof Error ? error.message : String(error)}`);
+  process.exit(1);
+});

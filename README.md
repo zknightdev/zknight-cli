@@ -1,0 +1,103 @@
+# zknight
+
+The ZKnight command line tool. It runs a local proxy that serves the OpenAI and Anthropic APIs on `127.0.0.1`, so tools such as Claude Code and OpenCode work unchanged, and sends every request to the ZKnight gateway as Oblivious HTTP through a separate relay, paid with unlinkable credit tokens instead of an API key.
+
+```
+your tool ──▶ zknight proxy (127.0.0.1) ──▶ relay (Cloudflare) ──▶ gateway (api.zknight.run) ──▶ model provider
+              seals the request,           sees your address,      sees the request,
+              attaches tokens               not the content         not your address or account
+```
+
+This repository holds the CLI and the relay. The gateway half runs in the ZKnight API; its protocol code is the same as [`src/protocol`](src/protocol).
+
+## What it uses
+
+| Part | Standard | Here |
+| --- | --- | --- |
+| Request relay | Oblivious HTTP, [RFC 9458](https://www.rfc-editor.org/rfc/rfc9458), with chunked OHTTP ([draft-ietf-ohai-chunked-ohttp](https://datatracker.ietf.org/doc/draft-ietf-ohai-chunked-ohttp/)) for streaming | HPKE X25519, HKDF-SHA256, AES-128-GCM. Requests inside are Binary HTTP, [RFC 9292](https://www.rfc-editor.org/rfc/rfc9292). |
+| Credit tokens | Privacy Pass, [RFC 9578](https://www.rfc-editor.org/rfc/rfc9578), token type 2 | Blind RSA, [RFC 9474](https://www.rfc-editor.org/rfc/rfc9474), RSABSSA-SHA384-PSS-Deterministic, 2048-bit keys. One issuer key for each of 17 denominations, from $0.0001 to $6.5536. |
+
+## Install
+
+Node.js 20.11 or later.
+
+```bash
+npm install -g zknight
+```
+
+## Use it with Claude Code
+
+```bash
+zknight login                 # paste an API key from app.zknight.run; it is read without echo
+zknight tokens buy --usd 5    # spends $5 of your organization's credit on tokens
+zknight proxy                 # leave it running
+```
+
+In another shell:
+
+```bash
+eval "$(zknight env claude)"
+claude
+```
+
+`zknight env opencode` prints the provider block for `opencode.json` instead.
+
+The API key is used for one thing: buying tokens, through the relay. Requests paid with tokens carry no key. `zknight proxy --pay key` sends the key inside the sealed request instead; the gateway then knows the organization, and the relay still does not see the content.
+
+## How a request is paid
+
+1. `tokens buy` makes random token inputs, blinds them, and asks the gateway to sign them. The gateway charges your organization and signs without seeing the inputs.
+2. For each request the proxy picks tokens worth at least the most the request can cost: its input, and its output cap at the model's price, plus 10%. It also sends blinded change requests and a random claim secret.
+3. The gateway checks the signatures, marks each token spent, runs the request, and charges the actual cost.
+4. The proxy collects the change with the claim secret, through the relay: fresh tokens signed blind, worth what was not used, rounded down to $0.0001.
+
+The wallet is a file in `~/.config/zknight` (or `$ZKNIGHT_HOME`), readable only by you. Anyone with the file can spend its tokens, the same as cash. If the proxy stops mid-request, the next start collects the change.
+
+## Check it yourself
+
+```bash
+zknight verify
+```
+
+It fetches the gateway's keys through the relay and directly, compares them, checks every token in the wallet against them, and sends one sealed request. The CLI pins the keys the first time it uses them. If they change later, it stops and asks you to check them with `zknight verify` and accept them with `zknight verify --accept-keys`. Add `--no-direct` to skip the direct request.
+
+You can also read the code that runs on each side: the relay is [`relay/src/index.ts`](relay/src/index.ts), deployed from this repository, and the protocol is [`src/protocol`](src/protocol).
+
+## What each side sees
+
+| | Sees | Does not see |
+| --- | --- | --- |
+| Relay | Your network address, when you send, and the size of each sealed message | The request, the response, your account |
+| Gateway | The request and the response, the tokens and their value, the relay's address | Your network address. With tokens: which organization bought them |
+| Model provider | The request, from ZKnight's servers under ZKnight's account | Your address, account, key or tokens |
+
+## Limits
+
+- **One team runs both the relay and the gateway.** They run on different providers and the relay code stores nothing, but you are trusting ZKnight not to combine what each side sees. Cloudflare, which runs the relay, handles your address. You can run the relay yourself (below) or point `--relay` at another party's relay.
+- **Timing and size.** Someone who can watch both the relay and the gateway can try to match requests by when they happen and how big they are.
+- **Amounts.** A purchase and later requests can be matched by value if few people buy tokens. Denominations are fixed so that tokens look alike, and change comes back as fresh tokens.
+- **The prompt itself.** The model provider, and the gateway while it handles a request, read the prompt. If the prompt names you, nothing here hides that.
+- **The wallet file.** Tokens are bearer value. Back the file up if it holds much, and keep it private.
+
+## Run your own relay
+
+The relay is a Cloudflare Worker that keeps no state of its own. It forwards only sealed messages and two key documents.
+
+```bash
+cd relay
+npx wrangler deploy
+zknight relay https://zknight-relay.<your-subdomain>.workers.dev
+```
+
+## Develop
+
+```bash
+npm install
+npm run check     # typecheck, tests, build
+```
+
+The tests run the real relay code in front of an in-memory gateway, and check that the gateway receives only `content-type` and `incremental` from the relay, and no key with a token-paid request.
+
+## License
+
+MIT
