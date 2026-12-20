@@ -1,6 +1,6 @@
 {
   "name": "zknight",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "ZKnight command line: buy unlinkable credit tokens and run a local proxy that sends model requests through an Oblivious HTTP relay.",
   "license": "MIT",
   "type": "module",
