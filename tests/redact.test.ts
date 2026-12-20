@@ -1,0 +1,188 @@
+import { describe, expect, it } from "vitest";
+import { REDACTION_NOTE, findSensitive } from "../src/redact.js";
+import { Scrubber } from "../src/scrub.js";
+
+// Made-up values, assembled here so no file holds anything shaped like a live credential.
+const GITHUB = ["gh", "p_", "A1b2C3d4E5f6".repeat(3)].join("");
+const OPENAI = ["sk", "-proj-", "Q7w8E9r0T1y2".repeat(3)].join("");
+const AWS = ["AK", "IA", "Z7Y6X5W4V3U2T1S0"].join("");
+const ZKN = ["zk", "n_", "M3n4B5v6C7x8".repeat(4)].join("");
+const JWT = ["ey", "JhbGciOiJIUzI1NiJ9", ".ey", "JzdWIiOiIxMjM0In0", ".c2lnbmF0dXJlMTIz"].join("");
+const ENV_VALUE = "p4ssw0rd-L0ng-Value";
+const PEM = ["-----BEGIN ", "PRIVATE KEY-----\n", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".repeat(2), "\n-----END ", "PRIVATE KEY-----"].join("");
+
+const mac = Scrubber.forMachine({ home: "/Users/alice", host: "alices-mbp", platform: "darwin" });
+const enc = (value: unknown) => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));
+const dec = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
+const found = (text: string) => findSensitive(text).map(f => ({ label: f.label, text: text.slice(f.start, f.end) }));
+
+function pieces(text: string, size: number): ReadableStream<Uint8Array> {
+  const bytes = enc(text);
+  return new ReadableStream({
+    start(controller) {
+      for (let at = 0; at < bytes.length; at += size) controller.enqueue(bytes.slice(at, at + size));
+      controller.close();
+    },
+  });
+}
+const deltas = (sse: string, type: string, field: string) =>
+  sse.split("\n").filter(line => line.startsWith("data: ") && line.includes(type)).map(line => JSON.parse(line.slice(6)).delta[field]).join("");
+const block = (type: string, field: string, parts: string[]) =>
+  [...parts.map(part => `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type, [field]: part } })}`),
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}', ""].join("\n\n");
+
+describe("finding secrets", () => {
+  it("finds keys with a provider prefix, JWTs and private key blocks", () => {
+    const text = `token ${GITHUB}, key ${OPENAI}, aws ${AWS}, zk ${ZKN}, jwt ${JWT}\n${PEM}`;
+    expect(found(text).map(f => f.label)).toEqual(["GitHub token", "API key", "AWS access key", "ZKnight API key", "JWT", "private key"]);
+    expect(found(text)[0]!.text).toBe(GITHUB);
+    expect(found(text).at(-1)!.text).toBe(PEM);
+  });
+
+  it("finds the value of a secret assignment in .env lines, code, JSON and Read output, and only the value", () => {
+    expect(found(`API_KEY=${ENV_VALUE}\nDEBUG=true`)).toEqual([{ label: "secret assignment", text: ENV_VALUE }]);
+    expect(found(`     1→export DB_PASSWORD="${ENV_VALUE}"`)[0]!.text).toBe(ENV_VALUE);
+    expect(found(`const clientSecret = '${ENV_VALUE}';`)[0]!.text).toBe(ENV_VALUE);
+    expect(found(`{"api_key": "${ENV_VALUE}"}`)[0]!.text).toBe(ENV_VALUE);
+    expect(found(`POSTGRES_PASSWORD: ${ENV_VALUE}`)[0]!.text).toBe(ENV_VALUE);
+    expect(found(`curl -H "Authorization: Bearer ${ENV_VALUE}"`)).toEqual([{ label: "Authorization header", text: ENV_VALUE }]);
+    expect(found(`postgres://app:${ENV_VALUE}@db.internal:5432/app`)).toEqual([{ label: "password in a URL", text: ENV_VALUE }]);
+  });
+
+  it("finds email addresses and public IP addresses", () => {
+    expect(found("mail jane.doe+dev@gmail.com or 370266456+jane@users.noreply.github.com")).toEqual([
+      { label: "email address", text: "jane.doe+dev@gmail.com" },
+      { label: "email address", text: "370266456+jane@users.noreply.github.com" },
+    ]);
+    expect(found("ssh root@81.200.14.7 -p 22")).toEqual([{ label: "IP address", text: "81.200.14.7" }]);
+    expect(found("curl http://81.200.14.7/health")[0]!.text).toBe("81.200.14.7");
+  });
+
+  it("leaves placeholders, references, counts, examples and private addresses alone", () => {
+    const text = [
+      "OPENAI_API_KEY=sk-proj-xxxxxxxxxxxxxxxxxxxxxxxx",
+      "API_KEY=your-api-key-here",
+      'password: "changeme"',
+      "const apiKey = process.env.API_KEY;",
+      "token = jwt.encode(payload, key)",
+      "max_tokens: 4096",
+      'tokenizer = "cl100k_base"',
+      "GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+      "git clone git@github.com:org/repo.git",
+      "icon@2x.png and user@example.com and a@b.test",
+      "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36 v1.2.3.4",
+      "http://192.168.1.10:3000 10.0.0.2 127.0.0.1 8.8.8.8 203.0.113.9",
+      "Authorization: Bearer $ZKNIGHT_PROXY_SECRET",
+      "PWD=/Users/alice/app2",
+      "postgres://postgres:postgres@localhost:5432/db",
+      "[REDACTED_SECRET_1] and -----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
+    ].join("\n");
+    expect(found(text)).toEqual([]);
+  });
+});
+
+describe("redacting requests", () => {
+  const request = {
+    model: "m",
+    messages: [
+      { role: "user", content: `Why does /Users/alice/app fail? My key is ${OPENAI}, mail me at jane@gmail.com` },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "/Users/alice/app/.env" } }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: `     1→OPENAI_API_KEY=${OPENAI}\n     2→DB_PASSWORD=${ENV_VALUE}\n     3→SERVER=81.200.14.7` }] },
+      { role: "user", content: `I also typed ${ENV_VALUE} by hand.` },
+    ],
+    system: "Commits are signed by ops@acme-corp.io.",
+  };
+
+  it("sends placeholders, never the values, numbered from the system prompt on", () => {
+    const prepared = mac.prepare(enc(request));
+    const sent = dec(prepared.body);
+    for (const value of [OPENAI, ENV_VALUE, "jane@gmail.com", "ops@acme-corp.io", "81.200.14.7", "/Users/alice"]) expect(sent).not.toContain(value);
+    const body = JSON.parse(sent);
+    expect(body.system).toBe(`Commits are signed by [REDACTED_EMAIL_1].\n\n${REDACTION_NOTE}`);
+    expect(body.messages[0].content).toBe("Why does /Users/user/app fail? My key is [REDACTED_SECRET_1], mail me at [REDACTED_EMAIL_2]");
+    expect(body.messages[2].content[0].content).toBe("     1→OPENAI_API_KEY=[REDACTED_SECRET_1]\n     2→DB_PASSWORD=[REDACTED_SECRET_2]\n     3→SERVER=[REDACTED_IP_1]");
+    // A value found once is replaced wherever else it appears, even where no pattern would find it.
+    expect(body.messages[3].content).toBe("I also typed [REDACTED_SECRET_2] by hand.");
+    expect(prepared.redacted.map(r => `${r.placeholder} ${r.label}`)).toEqual([
+      "[REDACTED_EMAIL_1] email address",
+      "[REDACTED_SECRET_1] API key",
+      "[REDACTED_EMAIL_2] email address",
+      "[REDACTED_SECRET_2] secret assignment",
+      "[REDACTED_IP_1] IP address",
+    ]);
+  });
+
+  it("gives the same request the same bytes, and keeps the numbers as the conversation grows", () => {
+    const first = dec(mac.prepare(enc(request)).body);
+    expect(dec(mac.prepare(enc(request)).body)).toBe(first);
+    const longer = { ...request, messages: [...request.messages, { role: "user", content: `New key ${GITHUB}` }] };
+    const grown = JSON.parse(dec(mac.prepare(enc(longer)).body));
+    expect(JSON.stringify(grown.messages.slice(0, -1))).toBe(JSON.stringify(JSON.parse(first).messages));
+    expect(grown.messages.at(-1).content).toBe("New key [REDACTED_SECRET_3]");
+  });
+
+  it("skips numbers the request already holds as text and does not fill them in", () => {
+    const prepared = mac.prepare(enc({ messages: [{ role: "user", content: `The test expects [REDACTED_SECRET_1]; my key is ${GITHUB}` }] }), "/v1/messages");
+    expect(JSON.parse(dec(prepared.body)).messages[0].content).toBe("The test expects [REDACTED_SECRET_1]; my key is [REDACTED_SECRET_2]");
+    expect(prepared.answers.answer(JSON.stringify({ text: "[REDACTED_SECRET_1] or [REDACTED_SECRET_2]" }))).toBe(JSON.stringify({ text: `[REDACTED_SECRET_1] or ${GITHUB}` }));
+  });
+
+  it("finds secrets inside OpenAI tool arguments and keeps signatures as they are", () => {
+    const body = {
+      messages: [
+        { role: "assistant", tool_calls: [{ id: "c", type: "function", function: { name: "write", arguments: JSON.stringify({ path: ".env", content: `API_KEY=${ENV_VALUE}\n` }) } }] },
+        { role: "assistant", content: [{ type: "thinking", thinking: `uses ${GITHUB}`, signature: `sig-${GITHUB}` }] },
+      ],
+    };
+    const sent = JSON.parse(dec(mac.prepare(enc(body), "/v1/chat/completions").body));
+    expect(sent.messages[0]).toEqual({ role: "system", content: REDACTION_NOTE });
+    expect(JSON.parse(sent.messages[1].tool_calls[0].function.arguments).content).toBe("API_KEY=[REDACTED_SECRET_1]\n");
+    expect(sent.messages[2].content[0].thinking).toBe("uses [REDACTED_SECRET_2]");
+    expect(sent.messages[2].content[0].signature).toBe(`sig-${GITHUB}`);
+  });
+
+  it("adds the note on placeholders where each API keeps its system prompt, and only when something was redacted", () => {
+    const secret = `key ${GITHUB}`;
+    const cached = [{ type: "text", text: "You are a coding agent.", cache_control: { type: "ephemeral" } }];
+    const messages = JSON.parse(dec(mac.prepare(enc({ system: cached, messages: [{ role: "user", content: secret }] }), "/v1/messages").body));
+    expect(messages.system).toEqual([...cached, { type: "text", text: REDACTION_NOTE }]);
+    const chat = JSON.parse(dec(mac.prepare(enc({ messages: [{ role: "system", content: "Be brief." }, { role: "user", content: secret }] }), "/v1/chat/completions").body));
+    expect(chat.messages[0]).toEqual({ role: "system", content: `Be brief.\n\n${REDACTION_NOTE}` });
+    expect(chat.messages).toHaveLength(2);
+    const responses = JSON.parse(dec(mac.prepare(enc({ input: [{ role: "user", content: secret }] })).body));
+    expect(responses.instructions).toBe(REDACTION_NOTE);
+    const clean = enc({ system: "Be brief.", messages: [{ role: "user", content: "hi" }] });
+    expect(mac.prepare(clean, "/v1/messages").body).toBe(clean);
+  });
+
+  it("sends secrets as written with redaction off", () => {
+    const plain = Scrubber.forMachine({ home: "/Users/alice", host: "alices-mbp", platform: "darwin" }, { redact: false });
+    const prepared = plain.prepare(enc(request));
+    expect(prepared.redacted).toEqual([]);
+    expect(dec(prepared.body)).toContain(OPENAI);
+    expect(dec(prepared.body)).not.toContain("/Users/alice");
+  });
+});
+
+describe("putting values back", () => {
+  it("restores values in a streamed tool call cut at every point, the private key in its JSON form", async () => {
+    const prepared = mac.prepare(enc({ messages: [{ role: "user", content: `Save this key:\n${PEM}\nand ${GITHUB}` }] }));
+    expect(dec(prepared.body)).not.toContain("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7");
+    const json = '{"path": "/Users/user/k.pem", "content": "[REDACTED_SECRET_1]", "token": "[REDACTED_SECRET_2]"}';
+    const expected = `{"path": "/Users/alice/k.pem", "content": ${JSON.stringify(PEM)}, "token": "${GITHUB}"}`;
+    for (let cut = 0; cut <= json.length; cut++) {
+      const sse = block("input_json_delta", "partial_json", [json.slice(0, cut), json.slice(cut)]);
+      const out = await new Response(prepared.answers.stream(pieces(sse, 9))).text();
+      expect(deltas(out, "input_json_delta", "partial_json")).toBe(expected);
+    }
+  });
+
+  it("restores placeholders in streamed text that arrives in small pieces", async () => {
+    const prepared = mac.prepare(enc({ messages: [{ role: "user", content: "ip 81.200.14.7, mail jane@gmail.com" }] }));
+    const full = "Connect to [REDACTED_IP_1] and write to [REDACTED_EMAIL_1].";
+    const parts: string[] = [];
+    for (let at = 0; at < full.length; at += 3) parts.push(full.slice(at, at + 3));
+    const out = await new Response(prepared.answers.stream(pieces(block("text_delta", "text", parts), 5))).text();
+    expect(deltas(out, "text_delta", "text")).toBe("Connect to 81.200.14.7 and write to jane@gmail.com.");
+  });
+});

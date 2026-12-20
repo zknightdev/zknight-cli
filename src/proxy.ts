@@ -5,7 +5,8 @@ import type { Fields } from "./protocol/bhttp.js";
 import { UNIT_NANOS } from "./protocol/tokens.js";
 import { NoTokensError, type Payment, type Payments, type Settlement } from "./payments.js";
 import { neededFrom, type Pricing } from "./pricing.js";
-import type { Scrubber } from "./scrub.js";
+import { describeCounts } from "./redact.js";
+import type { Answers, Scrubber } from "./scrub.js";
 import { readText, type InnerResponse, type Transport } from "./transport.js";
 
 /**
@@ -101,7 +102,7 @@ const drained = (res: ServerResponse) =>
     res.once("close", done);
   });
 
-async function relayAnswer(res: ServerResponse, inner: InnerResponse, scrub?: Scrubber) {
+async function relayAnswer(res: ServerResponse, inner: InnerResponse, scrub?: Answers) {
   const headers: Record<string, string> = {};
   for (const [name, value] of inner.headers) if (RETURNED.includes(name)) headers[name] = value;
   const type = inner.header("content-type") ?? "";
@@ -112,7 +113,7 @@ async function relayAnswer(res: ServerResponse, inner: InnerResponse, scrub?: Sc
     return;
   }
   res.writeHead(inner.status, headers);
-  const reader = (scrub && type.startsWith("text/event-stream") ? scrub.answerStream(inner.body) : inner.body).getReader();
+  const reader = (scrub && type.startsWith("text/event-stream") ? scrub.stream(inner.body) : inner.body).getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -166,7 +167,10 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
     if (!kind) return fail(res, dialect, 404, `${method} ${url.pathname} is not available through the ZKnight proxy.`);
     const read = method === "GET" ? new Uint8Array(0) : await readBody(req);
     if (read === null) return fail(res, dialect, 413, "The request body is larger than 4.5 MB.");
-    const body = options.scrub && method === "POST" ? options.scrub.request(read) : read;
+    const prepared = options.scrub && method === "POST" ? options.scrub.prepare(read, url.pathname) : null;
+    const body = prepared ? prepared.body : read;
+    const answers = prepared ? prepared.answers : undefined;
+    const redacted = prepared?.redacted.length ? ` (redacted ${describeCounts(prepared.redacted)})` : "";
 
     const headers: Fields = [];
     for (const name of FORWARDED) {
@@ -222,8 +226,8 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
           res.end(text);
           return;
         }
-        log(`${label} -> ${inner.status}`);
-        await relayAnswer(res, inner, options.scrub);
+        log(`${label} -> ${inner.status}${redacted}`);
+        await relayAnswer(res, inner, answers);
         return;
       } catch (error) {
         if (controller.signal.aborted) return;

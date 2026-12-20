@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Payments, pickTokens, walletValue } from "../src/payments.js";
 import { Pricing } from "../src/pricing.js";
 import { startProxy, unitsFromUsd, type RunningProxy } from "../src/proxy.js";
+import { REDACTION_NOTE } from "../src/redact.js";
 import { Scrubber } from "../src/scrub.js";
 import { UNIT_NANOS, decodeToken, fromBase64Url, valueNanos } from "../src/protocol/tokens.js";
 import { Transport } from "../src/transport.js";
@@ -204,6 +205,31 @@ describe("the proxy", () => {
       const sent = JSON.parse(new TextDecoder().decode(fake.state.inner.find(inner => inner.path === "/v1/messages")!.body));
       expect(sent.system).toBe("Working directory: /Users/user/proj on zknight-host");
       expect(sent.metadata).toBeUndefined();
+    } finally {
+      fake.state.sse = null;
+    }
+  });
+
+  it("redacts secrets per request and puts them back in that request's answer", async () => {
+    const { transport, payments, pricing } = services();
+    const lines: string[] = [];
+    const scrub = Scrubber.forMachine({ home: "/Users/alice", host: "alice-laptop", platform: "darwin" });
+    proxy = await startProxy({ port: 0, secret: SECRET, transport, payments, pricing, pay: "key", apiKey: API_KEY, maxNanos: 5n * DOLLAR, scrub, log: line => lines.push(line) });
+    const value = ["gh", "p_", "A1b2C3d4E5f6".repeat(3)].join("");
+    const delta = (text: string) => `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}`;
+    fake.state.sse = [delta("Set GITHUB_TOKEN=[REDACTED_SEC"), delta("RET_1] for [REDACTED_EMAIL_1]"), 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}', ""].join("\n\n");
+    try {
+      const body = { ...hello, messages: [{ role: "user", content: `My token is ${value}, I am jane@gmail.com` }] };
+      const response = await fetch(`${proxy.url}/v1/messages`, anthropic(body));
+      const text = (await response.text()).split("\n").filter(line => line.startsWith("data: ") && line.includes("text_delta")).map(line => JSON.parse(line.slice(6)).delta.text).join("");
+      expect(text).toBe(`Set GITHUB_TOKEN=${value} for jane@gmail.com`);
+      const sent = new TextDecoder().decode(fake.state.inner.find(inner => inner.path === "/v1/messages")!.body);
+      expect(sent).not.toContain(value);
+      expect(sent).not.toContain("jane@gmail.com");
+      expect(JSON.parse(sent).messages[0].content).toBe("My token is [REDACTED_SECRET_1], I am [REDACTED_EMAIL_1]");
+      expect(JSON.parse(sent).system).toBe(REDACTION_NOTE);
+      expect(lines).toContain("POST /v1/messages -> 200 (redacted 1 secret, 1 email)");
+      expect(lines.join("\n")).not.toContain(value);
     } finally {
       fake.state.sse = null;
     }

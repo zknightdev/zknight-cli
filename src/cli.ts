@@ -21,10 +21,11 @@ Usage
   zknight tokens buy --usd <n>      buy credit tokens with the API key's organization credits
   zknight tokens balance            collect pending change and show what the wallet holds
   zknight models                    list models and prices, through the relay
-  zknight proxy [--port 8787] [--pay tokens|key] [--max-usd 5] [--no-scrub]
+  zknight proxy [--port 8787] [--pay tokens|key] [--max-usd 5] [--no-scrub] [--no-redact]
                                     serve the OpenAI and Anthropic APIs on 127.0.0.1;
-                                    takes your home folder and host name out of requests
-  zknight scrub                     read a request body (JSON) on stdin and print what the proxy sends
+                                    takes your home folder, host name, secrets, email
+                                    addresses and IP addresses out of requests
+  zknight scrub [--no-redact]       read a request body (JSON) on stdin and print what the proxy sends
   zknight env claude|opencode [--port 8787]
                                     print the settings that point a tool at the proxy
   zknight verify [--accept-keys] [--no-direct]
@@ -174,29 +175,38 @@ function envLines(tool: string, port: number, secret: string): string[] {
 }
 
 function scrubLines(scrub: Scrubber): string[] {
-  if (!scrub.replaced.length) return ["Nothing on this machine to replace; client identifiers in the body are still removed."];
-  return [
-    "Replaced in requests and put back in answers:",
-    ...scrub.replaced.map(({ from, to }) => `  ${from} -> ${to}`),
-    "Removed: metadata.user_id, user, safety_identifier.",
-  ];
+  const lines = scrub.replaced.length
+    ? ["Replaced in requests and put back in answers:", ...scrub.replaced.map(({ from, to }) => `  ${from} -> ${to}`)]
+    : ["Nothing on this machine to replace."];
+  lines.push(scrub.redact
+    ? "Redacted per request and put back in answers: API keys and tokens, private keys, passwords, email addresses, public IP addresses (--no-redact turns this off)."
+    : "Redaction is off (--no-redact): secrets, email addresses and IP addresses go as written.");
+  lines.push("Removed: metadata.user_id, user, safety_identifier.");
+  return lines;
 }
 
-async function scrubStdin() {
+async function scrubStdin(flags: { "no-redact"?: boolean }) {
   if (process.stdin.isTTY) throw new Error("Pipe a request body in, for example: zknight scrub < request.json");
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-  const scrub = Scrubber.forMachine();
-  const body = new TextDecoder().decode(scrub.request(new Uint8Array(Buffer.concat(chunks))));
+  const scrub = Scrubber.forMachine({}, { redact: !flags["no-redact"] });
+  const prepared = scrub.prepare(new Uint8Array(Buffer.concat(chunks)));
+  const body = new TextDecoder().decode(prepared.body);
   try {
     out(JSON.stringify(JSON.parse(body), null, 2));
   } catch {
     out(body);
   }
   for (const line of scrubLines(scrub)) note(line);
+  if (prepared.redacted.length) {
+    note("Redacted in this request (the values stay on this machine):");
+    for (const { placeholder, label } of prepared.redacted) note(`  ${placeholder}  ${label}`);
+  } else if (scrub.redact) {
+    note("Nothing to redact in this request.");
+  }
 }
 
-async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string; "no-scrub"?: boolean }) {
+async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string; "no-scrub"?: boolean; "no-redact"?: boolean }) {
   const port = Number(flags.port ?? 8787);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("--port takes a port number.");
   const pay = (flags.pay ?? "tokens") as "tokens" | "key";
@@ -210,7 +220,7 @@ async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; r
     const wallet = await payments.wallet();
     if (!wallet.tokens.length && !wallet.payments.length) note("The wallet is empty: buy tokens with `zknight tokens buy --usd 5` before sending requests.");
   }
-  const scrub = flags["no-scrub"] ? undefined : Scrubber.forMachine();
+  const scrub = flags["no-scrub"] ? undefined : Scrubber.forMachine({}, { redact: !flags["no-redact"] });
   const running = await startProxy({
     port, secret, transport, payments, pricing, pay, apiKey: key, maxNanos, scrub,
     log: line => note(`${new Date().toISOString().slice(11, 19)} ${line}`),
@@ -304,6 +314,7 @@ async function main(argv: string[]) {
       "accept-keys": { type: "boolean" },
       "no-direct": { type: "boolean" },
       "no-scrub": { type: "boolean" },
+      "no-redact": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -337,7 +348,7 @@ async function main(argv: string[]) {
     case "proxy":
       return proxy(values);
     case "scrub":
-      return scrubStdin();
+      return scrubStdin(values);
     case "env": {
       const port = Number(values.port ?? 8787);
       for (const line of envLines(sub ?? "", port, await proxySecret())) out(line);

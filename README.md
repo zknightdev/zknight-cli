@@ -61,7 +61,22 @@ Answers are changed back as they stream in, so tools that work with absolute pat
 zknight scrub < request.json
 ```
 
-Nothing else is changed. Your username outside paths (in `ls -l` output or git author lines), email addresses, project names, file contents and how you write still reach the gateway and the model provider. Rewriting a prompt does not reliably hide who wrote it, so the proxy does not try. A file that already contains `/Users/user/...` comes back with your home folder in its place.
+### Secrets, email addresses and IP addresses
+
+The proxy also looks through each request for secrets and personal details and sends a numbered placeholder in place of each value it finds:
+
+| Found | Sent as |
+| --- | --- |
+| API keys and tokens with a known prefix (`sk-`, `ghp_`, `github_pat_`, `glpat-`, `AKIA`, `AIza`, `xoxb-`, `npm_`, `hf_`, `sk_live_`, `zkn_` and others), JWTs and private key blocks | `[REDACTED_SECRET_1]` |
+| The value of an assignment whose name says it is a key, secret, token or password (`API_KEY=...`, `"password": "..."`), and passwords in URLs and `Authorization` headers | `[REDACTED_SECRET_2]` |
+| Email addresses | `[REDACTED_EMAIL_1]` |
+| Public IPv4 addresses | `[REDACTED_IP_1]` |
+
+The values stay on your machine, held for that one request. Where a placeholder comes back in the answer, in text or in a tool call, the proxy writes the value in its place, so an agent that edits your `.env` still writes the real key. A value found once is replaced everywhere else it appears in the request. Numbers follow the order in which values first appear, so a conversation keeps the same placeholders from one request to the next and prompt caching keeps working. A request that holds placeholders also gets a short note at the end of its system prompt saying that they stand for real values the client puts back; without it, some models refuse to write a placeholder back. `zknight scrub` lists what it redacted, and `--no-redact` turns redaction off and keeps the rest of the scrub.
+
+Finding is by pattern. A secret in a form it does not know, such as a password in a sentence or a key with no telling prefix or name, goes through as written. Example values (`your-key-here`, `sk-...xxxx`), private addresses (`192.168.x.x`, `10.x.x.x`) and example domains (`example.com`) are left as they are.
+
+Nothing else is changed. Your username outside paths (in `ls -l` output), names, project names, file contents other than what the redaction finds, and how you write still reach the gateway and the model provider. Rewriting a prompt does not reliably hide who wrote it, so the proxy does not try. A file that already contains `/Users/user/...` comes back with your home folder in its place.
 
 ## How a request is paid
 
@@ -88,7 +103,7 @@ You can also read the code that runs on each side: the relay is [`relay/src/inde
 | --- | --- | --- |
 | Relay | Your network address, when you send, and the size of each sealed message | The request, the response, your account |
 | Gateway | The request and the response, the tokens and their value, the relay's address | Your network address. With tokens: which organization bought them |
-| Model provider | The request, from ZKnight's servers under ZKnight's account | Your address, account, key or tokens. With the scrub on: your home folder, host name and client ids |
+| Model provider | The request, from ZKnight's servers under ZKnight's account | Your address, account, key or tokens. With the scrub on: your home folder, host name, client ids, and the secrets, email addresses and IP addresses the redaction finds |
 
 ## Limits
 

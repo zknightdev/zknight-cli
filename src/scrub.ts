@@ -1,5 +1,6 @@
 import { homedir, hostname } from "node:os";
 import { posix, win32 } from "node:path";
+import { LITERAL_PLACEHOLDER, REDACTION_NOTE, Vault, type Redaction, type RedactionKind } from "./redact.js";
 
 /**
  * Takes details that point at this machine out of requests before they are sealed, and puts them back in the
@@ -11,14 +12,17 @@ import { posix, win32 } from "node:path";
  * `safety_identifier`). The replacement is fixed text, so the same request always scrubs to the same bytes and
  * prompt caching keeps working.
  *
- * Not touched: the username outside paths, email addresses, project names, file contents and writing style. Those
- * still reach the model provider.
+ * Secrets, email addresses and public IP addresses are swapped for numbered placeholders per request (see
+ * redact.ts) and put back in that request's answer.
+ *
+ * Not touched: the username outside paths, project names, file contents other than what redact.ts finds, and writing
+ * style. Those still reach the model provider.
  */
 
 export const HOST_PLACEHOLDER = "zknight-host";
 const PLACEHOLDER_USER = "user";
 
-type Rule = { from: string; to: string; before?: string; after: string };
+type Rule = { from: string; to: string; before?: string; after?: string };
 
 /** Characters that continue a path segment, an encoded project folder or a host name. */
 const PATH_NEXT = "[A-Za-z0-9_\\-]";
@@ -45,7 +49,7 @@ export class TextMap {
     this.froms = sorted.map(rule => rule.from);
     this.longest = Math.max(0, ...this.froms.map(from => from.length));
     this.pattern = sorted.length
-      ? new RegExp(sorted.map(rule => `${rule.before ? `(?<!${rule.before})` : ""}${escapeRegex(rule.from)}(?!${rule.after})`).join("|"), "g")
+      ? new RegExp(sorted.map(rule => `${rule.before ? `(?<!${rule.before})` : ""}${escapeRegex(rule.from)}${rule.after ? `(?!${rule.after})` : ""}`).join("|"), "g")
       : null;
   }
 
@@ -116,82 +120,36 @@ export class StreamMap {
 
 export type Direction = { text: TextMap; json: TextMap };
 
+const direction = (rules: Rule[]): Direction => ({
+  text: new TextMap(rules),
+  json: new TextMap(rules.map(rule => ({ ...rule, from: inJson(rule.from), to: inJson(rule.to) }))),
+});
+
 export type MachineDetails = { home?: string; host?: string; platform?: NodeJS.Platform };
 
-export class Scrubber {
-  /** From this machine's details to what is sent. */
-  readonly out: Direction;
-  /** From what comes back to this machine's details. */
-  readonly in: Direction;
-  /** What is replaced, for the proxy's startup message and `zknight scrub`. */
-  readonly replaced: { from: string; to: string }[];
+/** Where a found value may stand on its own when it is replaced again elsewhere in the same request. */
+const EDGES: Record<RedactionKind, { before: string; after: string }> = {
+  secret: { before: "[A-Za-z0-9]", after: "[A-Za-z0-9]" },
+  email: { before: "[A-Za-z0-9._%+\\-]", after: "[A-Za-z0-9\\-]" },
+  ip: { before: "[0-9A-Za-z.]", after: "[0-9]|\\.\\d" },
+};
 
-  constructor(rules: Rule[]) {
-    const back = rules.map(rule => ({ ...rule, from: rule.to, to: rule.from }));
-    const json = (list: Rule[]) => list.map(rule => ({ ...rule, from: inJson(rule.from), to: inJson(rule.to) }));
-    this.out = { text: new TextMap(rules), json: new TextMap(json(rules)) };
-    this.in = { text: new TextMap(back), json: new TextMap(json(back)) };
-    const seen = new Set<string>();
-    this.replaced = [];
-    for (const { from, to } of rules) {
-      if (from === to || seen.has(from)) continue;
-      seen.add(from);
-      this.replaced.push({ from, to });
-    }
-  }
+/** Puts this machine's details back in answers: whole JSON answers and streamed ones. */
+export class Answers {
+  constructor(private readonly direction: Direction) {}
 
-  /** The rules for this machine: its home folder and its host name. */
-  static forMachine(details: MachineDetails = {}): Scrubber {
-    const platform = details.platform ?? process.platform;
-    const home = details.home ?? homedir();
-    const host = details.host ?? hostname();
-    const paths = platform === "win32" ? win32 : posix;
-    const rules: Rule[] = [];
-
-    const user = paths.basename(home);
-    if (home.length > 3 && user && user !== PLACEHOLDER_USER) {
-      const placeholder = paths.join(paths.dirname(home), PLACEHOLDER_USER);
-      rules.push({ from: home, to: placeholder, after: PATH_NEXT });
-      if (platform === "win32") rules.push({ from: home.replace(/\\/g, "/"), to: placeholder.replace(/\\/g, "/"), after: PATH_NEXT });
-      rules.push({ from: encodeFolder(home), to: encodeFolder(placeholder), after: ENCODED_NEXT });
-    }
-
-    for (const name of [host, host.replace(/\.local$/i, "")]) {
-      if (name.length >= 4 && name.toLowerCase() !== "localhost" && name !== HOST_PLACEHOLDER) {
-        rules.push({ from: name, to: HOST_PLACEHOLDER, before: HOST_EDGE, after: HOST_EDGE });
-      }
-    }
-    return new Scrubber(rules);
-  }
-
-  /** The request body as it should be sent: details replaced, client identifiers removed. Not a JSON object: unchanged. */
-  request(body: Uint8Array): Uint8Array {
-    if (!body.byteLength) return body;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(new TextDecoder().decode(body));
-    } catch {
-      return body;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return body;
-    const scrubbed = mapDeep(parsed, this.out) as Record<string, unknown>;
-    removeIdentifiers(scrubbed);
-    const after = JSON.stringify(scrubbed);
-    return after === JSON.stringify(parsed) ? body : new TextEncoder().encode(after);
-  }
-
-  /** A whole JSON answer with this machine's details put back. Not JSON: unchanged. */
+  /** A whole JSON answer with the details put back. Not JSON: unchanged. */
   answer(text: string): string {
     try {
-      return JSON.stringify(mapDeep(JSON.parse(text), this.in));
+      return JSON.stringify(mapDeep(JSON.parse(text), this.direction));
     } catch {
       return text;
     }
   }
 
-  /** A streamed answer (server-sent events) with this machine's details put back as the text arrives. */
-  answerStream(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
-    const events = new EventMapper(this.in);
+  /** A streamed answer (server-sent events) with the details put back as the text arrives. */
+  stream(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    const events = new EventMapper(this.direction);
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
     let buffer = "";
@@ -214,6 +172,200 @@ export class Scrubber {
   }
 }
 
+/** A request as it will be sent, with what puts its details back in its answer. */
+export type Prepared = { body: Uint8Array; answers: Answers; redacted: Redaction[] };
+
+export class Scrubber {
+  /** From this machine's details to what is sent. */
+  readonly out: Direction;
+  /** From what comes back to this machine's details. */
+  readonly in: Direction;
+  /** What is replaced, for the proxy's startup message and `zknight scrub`. */
+  readonly replaced: { from: string; to: string }[];
+  /** Whether secrets, email addresses and public IP addresses are swapped for placeholders. */
+  readonly redact: boolean;
+  private readonly rules: Rule[];
+  private readonly back: Rule[];
+  private readonly answers: Answers;
+
+  constructor(rules: Rule[], options: { redact?: boolean } = {}) {
+    this.rules = rules;
+    this.back = rules.map(rule => ({ ...rule, from: rule.to, to: rule.from }));
+    this.out = direction(rules);
+    this.in = direction(this.back);
+    this.answers = new Answers(this.in);
+    this.redact = options.redact ?? true;
+    const seen = new Set<string>();
+    this.replaced = [];
+    for (const { from, to } of rules) {
+      if (from === to || seen.has(from)) continue;
+      seen.add(from);
+      this.replaced.push({ from, to });
+    }
+  }
+
+  /** The rules for this machine: its home folder and its host name. */
+  static forMachine(details: MachineDetails = {}, options: { redact?: boolean } = {}): Scrubber {
+    const platform = details.platform ?? process.platform;
+    const home = details.home ?? homedir();
+    const host = details.host ?? hostname();
+    const paths = platform === "win32" ? win32 : posix;
+    const rules: Rule[] = [];
+
+    const user = paths.basename(home);
+    if (home.length > 3 && user && user !== PLACEHOLDER_USER) {
+      const placeholder = paths.join(paths.dirname(home), PLACEHOLDER_USER);
+      rules.push({ from: home, to: placeholder, after: PATH_NEXT });
+      if (platform === "win32") rules.push({ from: home.replace(/\\/g, "/"), to: placeholder.replace(/\\/g, "/"), after: PATH_NEXT });
+      rules.push({ from: encodeFolder(home), to: encodeFolder(placeholder), after: ENCODED_NEXT });
+    }
+
+    for (const name of [host, host.replace(/\.local$/i, "")]) {
+      if (name.length >= 4 && name.toLowerCase() !== "localhost" && name !== HOST_PLACEHOLDER) {
+        rules.push({ from: name, to: HOST_PLACEHOLDER, before: HOST_EDGE, after: HOST_EDGE });
+      }
+    }
+    return new Scrubber(rules, options);
+  }
+
+  /**
+   * The request body as it should be sent, and what puts its details back in its answer: this machine's details
+   * replaced, secrets and personal details swapped for placeholders (with a note on them in the system prompt), client
+   * identifiers removed. `path` is the API path the body goes to; without it the API is guessed from the body. Not a
+   * JSON object: unchanged.
+   */
+  prepare(body: Uint8Array, path?: string): Prepared {
+    const unchanged: Prepared = { body, answers: this.answers, redacted: [] };
+    if (!body.byteLength) return unchanged;
+    let raw: string;
+    let parsed: unknown;
+    try {
+      raw = new TextDecoder().decode(body);
+      parsed = JSON.parse(raw);
+    } catch {
+      return unchanged;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return unchanged;
+
+    let out = this.out;
+    let answers = this.answers;
+    let redacted: Redaction[] = [];
+    if (this.redact) {
+      const vault = new Vault(new Set(raw.match(LITERAL_PLACEHOLDER) ?? []));
+      collectDeep(parsed, vault, undefined, true);
+      if (vault.found.length) {
+        const entries = vault.entries;
+        // One pass for everything, so a value put in place is never replaced again.
+        out = direction([...this.rules, ...entries.map(({ value, placeholder, kind }) => ({ from: value, to: placeholder, ...EDGES[kind] }))]);
+        answers = new Answers(direction([...this.back, ...entries.map(({ value, placeholder }) => ({ from: placeholder, to: value }))]));
+        redacted = vault.found;
+      }
+    }
+    const scrubbed = mapDeep(parsed, out) as Record<string, unknown>;
+    removeIdentifiers(scrubbed);
+    if (redacted.length) addNote(scrubbed, apiOf(path, scrubbed));
+    const after = JSON.stringify(scrubbed);
+    return { body: after === JSON.stringify(parsed) ? body : new TextEncoder().encode(after), answers, redacted };
+  }
+
+  /** The request body as it should be sent. */
+  request(body: Uint8Array): Uint8Array {
+    return this.prepare(body).body;
+  }
+
+  /** A whole JSON answer with this machine's details put back. Not JSON: unchanged. */
+  answer(text: string): string {
+    return this.answers.answer(text);
+  }
+
+  /** A streamed answer (server-sent events) with this machine's details put back as the text arrives. */
+  answerStream(body: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    return this.answers.stream(body);
+  }
+}
+
+type Api = "messages" | "chat" | "responses" | "other";
+
+/** Which API a body is for: from its path, or guessed from its shape for `zknight scrub`. */
+function apiOf(path: string | undefined, body: Record<string, unknown>): Api {
+  if (path) {
+    if (path.startsWith("/v1/messages")) return "messages";
+    if (path === "/v1/chat/completions") return "chat";
+    if (path === "/v1/responses") return "responses";
+    return "other";
+  }
+  if (typeof body.instructions === "string" || (Array.isArray(body.input) && body.input.some(item => item && typeof item === "object"))) return "responses";
+  if (!Array.isArray(body.messages)) return "other";
+  if ("system" in body) return "messages";
+  const messages = body.messages as { role?: unknown }[];
+  if (messages.some(message => ["system", "developer", "tool"].includes(String(message?.role)))) return "chat";
+  return /"type":"tool_(?:use|result)"/.test(JSON.stringify(messages)) ? "messages" : "chat";
+}
+
+/** Puts REDACTION_NOTE at the end of the system prompt, after anything the tool cached. */
+function addNote(body: Record<string, unknown>, api: Api) {
+  const text = (value: unknown) => (typeof value === "string" && value ? `${value}\n\n${REDACTION_NOTE}` : REDACTION_NOTE);
+  if (api === "messages") {
+    body.system = Array.isArray(body.system) ? [...body.system, { type: "text", text: REDACTION_NOTE }] : text(body.system);
+  } else if (api === "responses") {
+    if (body.instructions === undefined || typeof body.instructions === "string") body.instructions = text(body.instructions);
+  } else if (api === "chat" && Array.isArray(body.messages)) {
+    const messages = [...(body.messages as Record<string, unknown>[])];
+    let last = -1;
+    while (last + 1 < messages.length && ["system", "developer"].includes(String(messages[last + 1]?.role))) last++;
+    if (last < 0) {
+      messages.unshift({ role: "system", content: REDACTION_NOTE });
+    } else {
+      const message = messages[last]!;
+      messages[last] = { ...message, content: Array.isArray(message.content) ? [...message.content, { type: "text", text: REDACTION_NOTE }] : text(message.content) };
+    }
+    body.messages = messages;
+  }
+}
+
+/** Fields that hold signed or encrypted data: never changed. */
+const opaque = (object: Record<string, unknown>, name: string) =>
+  name === "signature" || name === "encrypted_content" || (name === "data" && (object.type === "base64" || object.type === "redacted_thinking"));
+
+/** Tool definitions and the system prompt come first in the prompt, so numbering them first keeps it stable. */
+const FIRST = ["tools", "system", "instructions"];
+const LAST = ["messages", "input", "contents", "prompt"];
+const rank = (name: string) => (FIRST.includes(name) ? 0 : LAST.includes(name) ? 2 : 1);
+
+const decodeJsonString = (match: string) => {
+  try {
+    return JSON.parse(`"${match}"`) as string;
+  } catch {
+    return match;
+  }
+};
+
+/** Gives every secret and personal detail in a request its placeholder, in prompt order. */
+function collectDeep(value: unknown, vault: Vault, key?: string, top = false): void {
+  if (typeof value === "string") {
+    if (key === "arguments" || key === "partial_json") {
+      try {
+        const inner: unknown = JSON.parse(value);
+        if (inner && typeof inner === "object") return collectDeep(inner, vault);
+      } catch {
+        // Not whole JSON: look at the text as it is.
+      }
+      return vault.collect(value, decodeJsonString);
+    }
+    return vault.collect(value);
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectDeep(item, vault);
+    return;
+  }
+  if (value && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    const names = Object.keys(object);
+    if (top) names.sort((a, b) => rank(a) - rank(b));
+    for (const name of names) if (!opaque(object, name)) collectDeep(object[name], vault, name);
+  }
+}
+
 /** Every string in a JSON value mapped. Strings that hold JSON text (tool arguments) use the JSON forms. */
 function mapDeep(value: unknown, direction: Direction, key?: string): unknown {
   if (typeof value === "string") return key === "arguments" || key === "partial_json" ? direction.json.apply(value) : direction.text.apply(value);
@@ -222,8 +374,8 @@ function mapDeep(value: unknown, direction: Direction, key?: string): unknown {
     const object = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     for (const [name, item] of Object.entries(object)) {
-      // Base64 attachments are not text.
-      out[name] = name === "data" && object.type === "base64" ? item : mapDeep(item, direction, name);
+      // Base64 attachments, signatures and encrypted reasoning are not text.
+      out[name] = opaque(object, name) ? item : mapDeep(item, direction, name);
     }
     return out;
   }
