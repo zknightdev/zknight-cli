@@ -89,6 +89,8 @@ npx wrangler deploy
 zknight relay https://zknight-relay.<your-subdomain>.workers.dev
 ```
 
+Then run `zknight verify`: it fetches the gateway's keys through your relay and directly, and shows whether they match.
+
 ## Develop
 
 ```bash
