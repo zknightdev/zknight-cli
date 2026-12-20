@@ -44,6 +44,25 @@ claude
 
 The API key is used for one thing: buying tokens, through the relay. Requests paid with tokens carry no key. `zknight proxy --pay key` sends the key inside the sealed request instead; the gateway then knows the organization, and the relay still does not see the content.
 
+## What the proxy takes out of requests
+
+Tools put details about your machine into every request. Claude Code's system prompt names your working directory, which usually holds your username, and its request body carries a stable account and session id. The proxy changes these on your machine, before the request is sealed:
+
+| On your machine | Sent as |
+| --- | --- |
+| Your home folder, for example `/Users/alice` | `/Users/user` |
+| The same folder in Claude Code's project folders, `-Users-alice-...` | `-Users-user-...` |
+| Your host name, for example `Alices-MacBook-Pro.local` | `zknight-host` |
+| `metadata.user_id` (Anthropic), `user` and `safety_identifier` (OpenAI) | removed |
+
+Answers are changed back as they stream in, so tools that work with absolute paths keep working, and the replacement is fixed text, so prompt caching still works. `zknight proxy` prints what it replaces when it starts; `--no-scrub` turns it off. To see exactly what the proxy would send for a request body:
+
+```bash
+zknight scrub < request.json
+```
+
+Nothing else is changed. Your username outside paths (in `ls -l` output or git author lines), email addresses, project names, file contents and how you write still reach the gateway and the model provider. Rewriting a prompt does not reliably hide who wrote it, so the proxy does not try. A file that already contains `/Users/user/...` comes back with your home folder in its place.
+
 ## How a request is paid
 
 1. `tokens buy` makes random token inputs, blinds them, and asks the gateway to sign them. The gateway charges your organization and signs without seeing the inputs.
@@ -69,14 +88,14 @@ You can also read the code that runs on each side: the relay is [`relay/src/inde
 | --- | --- | --- |
 | Relay | Your network address, when you send, and the size of each sealed message | The request, the response, your account |
 | Gateway | The request and the response, the tokens and their value, the relay's address | Your network address. With tokens: which organization bought them |
-| Model provider | The request, from ZKnight's servers under ZKnight's account | Your address, account, key or tokens |
+| Model provider | The request, from ZKnight's servers under ZKnight's account | Your address, account, key or tokens. With the scrub on: your home folder, host name and client ids |
 
 ## Limits
 
 - **One team runs both the relay and the gateway.** They run on different providers and the relay code stores nothing, but you are trusting ZKnight not to combine what each side sees. Cloudflare, which runs the relay, handles your address. You can run the relay yourself (below) or point `--relay` at another party's relay.
 - **Timing and size.** Someone who can watch both the relay and the gateway can try to match requests by when they happen and how big they are.
 - **Amounts.** A purchase and later requests can be matched by value if few people buy tokens. Denominations are fixed so that tokens look alike, and change comes back as fresh tokens.
-- **The prompt itself.** The model provider, and the gateway while it handles a request, read the prompt. If the prompt names you, nothing here hides that.
+- **The prompt itself.** The model provider, and the gateway while it handles a request, read the prompt. The proxy takes out your home folder, host name and client ids (above); if the rest of the prompt names you, nothing here hides that.
 - **The wallet file.** Tokens are bearer value. Back the file up if it holds much, and keep it private.
 
 ## Run your own relay

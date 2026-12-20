@@ -6,6 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { Payments, pickTokens, walletValue } from "../src/payments.js";
 import { Pricing } from "../src/pricing.js";
 import { startProxy, unitsFromUsd, type RunningProxy } from "../src/proxy.js";
+import { Scrubber } from "../src/scrub.js";
 import { UNIT_NANOS, decodeToken, fromBase64Url, valueNanos } from "../src/protocol/tokens.js";
 import { Transport } from "../src/transport.js";
 import { API_KEY, RELAY, fakeGateway } from "./support/fake-gateway.js";
@@ -187,6 +188,25 @@ describe("the proxy", () => {
     const paid = fake.state.inner.find(inner => inner.path === "/v1/messages")!;
     expect(paid.headers).toContainEqual(["authorization", `Bearer ${API_KEY}`]);
     expect(paid.headers.map(([name]) => name)).not.toContain("zknight-tokens");
+  });
+
+  it("takes this machine's details out of requests and puts them back in streamed answers", async () => {
+    const { transport, payments, pricing } = services();
+    const scrub = Scrubber.forMachine({ home: "/Users/alice", host: "alice-laptop", platform: "darwin" });
+    proxy = await startProxy({ port: 0, secret: SECRET, transport, payments, pricing, pay: "key", apiKey: API_KEY, maxNanos: 5n * DOLLAR, scrub });
+    const delta = (text: string) => `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } })}`;
+    fake.state.sse = [delta("Opening /Users/us"), delta("er/proj on zknight-host"), 'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}', ""].join("\n\n");
+    try {
+      const body = { ...hello, metadata: { user_id: "user_1_account_2_session_3" }, system: "Working directory: /Users/alice/proj on alice-laptop" };
+      const response = await fetch(`${proxy.url}/v1/messages`, anthropic(body));
+      const text = (await response.text()).split("\n").filter(line => line.startsWith("data: ") && line.includes("text_delta")).map(line => JSON.parse(line.slice(6)).delta.text).join("");
+      expect(text).toBe("Opening /Users/alice/proj on alice-laptop");
+      const sent = JSON.parse(new TextDecoder().decode(fake.state.inner.find(inner => inner.path === "/v1/messages")!.body));
+      expect(sent.system).toBe("Working directory: /Users/user/proj on zknight-host");
+      expect(sent.metadata).toBeUndefined();
+    } finally {
+      fake.state.sse = null;
+    }
   });
 
   it("answers only this machine, with its secret, on the paths it serves", async () => {

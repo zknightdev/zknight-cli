@@ -61,10 +61,12 @@ export async function fakeGateway() {
     outerHeaders: [] as Headers[],
     /** Every opened inner request. */
     inner: [] as BinaryRequest[],
+    /** Replaces the streamed answer to paid requests when set. */
+    sse: null as string | null,
   };
 
   function paidRequest(inner: BinaryRequest, header: (name: string) => string | null): Answer {
-    const sse = inner.path.startsWith("/v1/messages") ? messagesSse : chatSse;
+    const sse = state.sse ?? (inner.path.startsWith("/v1/messages") ? messagesSse : chatSse);
     const streamed: Answer = { status: 200, headers: [["content-type", "text/event-stream"]], body: utf8(sse) };
     if (header("authorization") === `Bearer ${API_KEY}`) return streamed;
     const raw = header("zknight-tokens");

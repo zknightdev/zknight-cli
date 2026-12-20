@@ -5,6 +5,7 @@ import type { Fields } from "./protocol/bhttp.js";
 import { UNIT_NANOS } from "./protocol/tokens.js";
 import { NoTokensError, type Payment, type Payments, type Settlement } from "./payments.js";
 import { neededFrom, type Pricing } from "./pricing.js";
+import type { Scrubber } from "./scrub.js";
 import { readText, type InnerResponse, type Transport } from "./transport.js";
 
 /**
@@ -27,6 +28,8 @@ export type ProxyOptions = {
   apiKey?: string;
   /** The most one request may bring in tokens, in nanodollars. The change comes back. */
   maxNanos: bigint;
+  /** Takes this machine's details out of requests and puts them back in answers. None: requests go as they are. */
+  scrub?: Scrubber;
   log?: (line: string) => void;
 };
 
@@ -98,11 +101,18 @@ const drained = (res: ServerResponse) =>
     res.once("close", done);
   });
 
-async function relayAnswer(res: ServerResponse, inner: InnerResponse) {
+async function relayAnswer(res: ServerResponse, inner: InnerResponse, scrub?: Scrubber) {
   const headers: Record<string, string> = {};
   for (const [name, value] of inner.headers) if (RETURNED.includes(name)) headers[name] = value;
+  const type = inner.header("content-type") ?? "";
+  if (scrub && type.startsWith("application/json")) {
+    const text = scrub.answer(await readText(inner));
+    res.writeHead(inner.status, headers);
+    res.end(text);
+    return;
+  }
   res.writeHead(inner.status, headers);
-  const reader = inner.body.getReader();
+  const reader = (scrub && type.startsWith("text/event-stream") ? scrub.answerStream(inner.body) : inner.body).getReader();
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -154,8 +164,9 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
     if (!sameSecret(presentedSecret(req), options.secret)) return fail(res, dialect, 401, "Send the proxy's secret as the API key (see `zknight env`).");
     const kind = kindOf(method, url.pathname);
     if (!kind) return fail(res, dialect, 404, `${method} ${url.pathname} is not available through the ZKnight proxy.`);
-    const body = method === "GET" ? new Uint8Array(0) : await readBody(req);
-    if (body === null) return fail(res, dialect, 413, "The request body is larger than 4.5 MB.");
+    const read = method === "GET" ? new Uint8Array(0) : await readBody(req);
+    if (read === null) return fail(res, dialect, 413, "The request body is larger than 4.5 MB.");
+    const body = options.scrub && method === "POST" ? options.scrub.request(read) : read;
 
     const headers: Fields = [];
     for (const name of FORWARDED) {
@@ -212,7 +223,7 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
           return;
         }
         log(`${label} -> ${inner.status}`);
-        await relayAnswer(res, inner);
+        await relayAnswer(res, inner, options.scrub);
         return;
       } catch (error) {
         if (controller.signal.aborted) return;

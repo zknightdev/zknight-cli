@@ -6,6 +6,7 @@ import { parseDirectory, valueNanos } from "./protocol/tokens.js";
 import { Payments, pendingValue, walletValue } from "./payments.js";
 import { Pricing } from "./pricing.js";
 import { nanosFromUsd, startProxy, unitsFromUsd } from "./proxy.js";
+import { Scrubber } from "./scrub.js";
 import { home } from "./store.js";
 import { Transport, readJsonBody, readPins, sha256Hex, writePins } from "./transport.js";
 
@@ -20,8 +21,10 @@ Usage
   zknight tokens buy --usd <n>      buy credit tokens with the API key's organization credits
   zknight tokens balance            collect pending change and show what the wallet holds
   zknight models                    list models and prices, through the relay
-  zknight proxy [--port 8787] [--pay tokens|key] [--max-usd 5]
-                                    serve the OpenAI and Anthropic APIs on 127.0.0.1
+  zknight proxy [--port 8787] [--pay tokens|key] [--max-usd 5] [--no-scrub]
+                                    serve the OpenAI and Anthropic APIs on 127.0.0.1;
+                                    takes your home folder and host name out of requests
+  zknight scrub                     read a request body (JSON) on stdin and print what the proxy sends
   zknight env claude|opencode [--port 8787]
                                     print the settings that point a tool at the proxy
   zknight verify [--accept-keys] [--no-direct]
@@ -170,7 +173,30 @@ function envLines(tool: string, port: number, secret: string): string[] {
   throw new Error("Choose claude or opencode.");
 }
 
-async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string }) {
+function scrubLines(scrub: Scrubber): string[] {
+  if (!scrub.replaced.length) return ["Nothing on this machine to replace; client identifiers in the body are still removed."];
+  return [
+    "Replaced in requests and put back in answers:",
+    ...scrub.replaced.map(({ from, to }) => `  ${from} -> ${to}`),
+    "Removed: metadata.user_id, user, safety_identifier.",
+  ];
+}
+
+async function scrubStdin() {
+  if (process.stdin.isTTY) throw new Error("Pipe a request body in, for example: zknight scrub < request.json");
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
+  const scrub = Scrubber.forMachine();
+  const body = new TextDecoder().decode(scrub.request(new Uint8Array(Buffer.concat(chunks))));
+  try {
+    out(JSON.stringify(JSON.parse(body), null, 2));
+  } catch {
+    out(body);
+  }
+  for (const line of scrubLines(scrub)) note(line);
+}
+
+async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string; "no-scrub"?: boolean }) {
   const port = Number(flags.port ?? 8787);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("--port takes a port number.");
   const pay = (flags.pay ?? "tokens") as "tokens" | "key";
@@ -184,12 +210,15 @@ async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; r
     const wallet = await payments.wallet();
     if (!wallet.tokens.length && !wallet.payments.length) note("The wallet is empty: buy tokens with `zknight tokens buy --usd 5` before sending requests.");
   }
+  const scrub = flags["no-scrub"] ? undefined : Scrubber.forMachine();
   const running = await startProxy({
-    port, secret, transport, payments, pricing, pay, apiKey: key, maxNanos,
+    port, secret, transport, payments, pricing, pay, apiKey: key, maxNanos, scrub,
     log: line => note(`${new Date().toISOString().slice(11, 19)} ${line}`),
   });
   out(`ZKnight proxy on ${running.url}`);
   out(`Relay ${transport.relayUrl}; paying with ${pay === "tokens" ? "credit tokens (no API key in requests)" : "the API key, inside sealed requests"}.`);
+  if (scrub) for (const line of scrubLines(scrub)) out(line);
+  else out("Scrubbing is off (--no-scrub): requests go as your tools write them.");
   out("");
   out("Claude Code:");
   for (const line of envLines("claude", running.port, secret)) out(`  ${line}`);
@@ -274,6 +303,7 @@ async function main(argv: string[]) {
       json: { type: "boolean" },
       "accept-keys": { type: "boolean" },
       "no-direct": { type: "boolean" },
+      "no-scrub": { type: "boolean" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -306,6 +336,8 @@ async function main(argv: string[]) {
       return models(values.relay);
     case "proxy":
       return proxy(values);
+    case "scrub":
+      return scrubStdin();
     case "env": {
       const port = Number(values.port ?? 8787);
       for (const line of envLines(sub ?? "", port, await proxySecret())) out(line);
