@@ -56,7 +56,7 @@ Redaction is off by default. Turned on, the client replaces values it finds in a
 const client = new ZKnight({ redact: { terms: ["Acme Corp"] } });
 
 const reply = await client.chat.completions.create({
-  model: "anthropic/claude-fable-5.2",
+  model: "your-model",
   messages: [{ role: "user", content: "Write a payment note for Acme Corp to GB82 WEST 1234 5698 7654 32." }],
 });
 // Sent: "Write a payment note for [REDACTED_TERM_1] to [REDACTED_IBAN_1]."
@@ -68,8 +68,8 @@ const reply = await client.chat.completions.create({
 | API keys and tokens with a known prefix, JWTs, private key blocks, values of assignments named like a key, secret, token or password, and passwords in URLs and `Authorization` headers | `[REDACTED_SECRET_1]` |
 | Email addresses | `[REDACTED_EMAIL_1]` |
 | Public IPv4 addresses | `[REDACTED_IP_1]` |
-| Payment card numbers, 13 to 19 digits, plain or in printed groups, that pass the Luhn check and start with a Visa, Mastercard, American Express, Discover, Diners Club, JCB, UnionPay or Mir prefix at a length that network issues | `[REDACTED_CARD_1]` |
-| IBANs, whole or in groups of four, with a registered country code, that country's length and check digits that pass mod 97 (ISO 13616) | `[REDACTED_IBAN_1]` |
+| Payment card numbers, 13 to 19 digits, plain or in printed groups (spaces, hyphens or dots), that pass the Luhn check and start with a Visa, Mastercard, American Express, Discover, Diners Club, JCB, UnionPay or Mir prefix at a length that network issues | `[REDACTED_CARD_1]` |
+| IBANs, whole or in groups of four (spaces or hyphens), with a registered country code, that country's length and check digits that pass mod 97 (ISO 13616) | `[REDACTED_IBAN_1]` |
 | Words and phrases you list in `terms`, matched as whole words in any case | `[REDACTED_TERM_1]` |
 
 | Option | |
@@ -77,9 +77,9 @@ const reply = await client.chat.completions.create({
 | `redact: true` | Every kind above except terms. |
 | `redact: { kinds, terms, onRedact }` | `kinds` picks from `"secret"`, `"email"`, `"ip"`, `"card"` and `"iban"` (all by default). `terms` lists words to hide; each needs at least 2 characters. `onRedact(redacted, { path })` is called after a request is redacted, with each placeholder and its kind, never the value. |
 
-Set `redact` on the client for every request, or in a method's second argument for one: `{ redact: false }` sends one request as written, `{ redact: true }` or options turn it on for one. A value found once is replaced everywhere in the request, numbers follow the order in which values first appear so prompt caching keeps working, and a request that holds placeholders gets a short note at the end of its system prompt saying they stand for real values the client puts back. The values stay in memory for that one request; retries send the same redacted body. Embeddings are redacted too, so the vector you get back is of the text with placeholders. Error bodies are not changed.
+Set `redact` on the client for every request, or in a method's second argument for one: `{ redact: false }` sends one request as written, `{ redact: true }` turns it on for one, and options change only the fields they name, so `{ redact: { kinds: ["card"] } }` keeps the client's `terms`. A value found once is replaced everywhere in the request, numbers follow the order in which values first appear so prompt caching keeps working, and a request that holds placeholders gets a short note at the end of its system prompt saying they stand for real values the client puts back. The values stay in memory for that one request; retries send the same redacted body. Embeddings are redacted too, so the vector you get back is of the text with placeholders, and token counts are of the request as it would be sent. Error bodies are not changed.
 
-Finding is by pattern and by your list. The client finds no names by itself, only the words you list. It leaves a secret in a form it does not know, street addresses, phone numbers, ID numbers, bank account numbers in other formats and IPv6 addresses as written. Example values, private addresses, example domains and the test card numbers payment processors publish (`4242 4242 4242 4242`) are left as they are, and so are numbers that fail their check digits.
+Finding is by pattern and by your list. The client finds no names by itself, only the words you list. It looks at text, object keys included, and not at JSON numbers or images and files sent as encoded data. It leaves a secret in a form it does not know, street addresses, phone numbers, ID numbers, bank account numbers in other formats and IPv6 addresses as written. Example values, private addresses, example domains and the test card numbers payment processors publish (`4242 4242 4242 4242`) are left as they are, and so are numbers that fail their check digits.
 
 To use the same redaction with another client, `zknight-sdk/redact` exports `Redactor`:
 

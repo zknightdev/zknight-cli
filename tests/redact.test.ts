@@ -208,6 +208,13 @@ describe("account numbers and listed terms in the proxy", () => {
     expect(deltas(out, "text_delta", "text")).toBe(`Paid ${IBAN} for Acme Corp (/Users/alice)`);
   });
 
+  it("reports nothing for identifiers it removes before sending", () => {
+    const scrub = Scrubber.forMachine({ home: "/Users/alice", host: "alices-mbp", platform: "darwin" });
+    const prepared = scrub.prepare(enc({ user: "bob@gmail.com", metadata: { user_id: CARD }, messages: [{ role: "user", content: "hi" }] }), "/v1/messages");
+    expect(prepared.redacted).toEqual([]);
+    expect(JSON.parse(dec(prepared.body))).toEqual({ messages: [{ role: "user", content: "hi" }] });
+  });
+
   it("turns all of it off with redaction off", () => {
     const plain = Scrubber.forMachine({ home: "/Users/alice", host: "alices-mbp", platform: "darwin" }, { redact: false });
     expect(dec(plain.prepare(enc({ messages: [{ role: "user", content: CARD }] })).body)).toContain(CARD);

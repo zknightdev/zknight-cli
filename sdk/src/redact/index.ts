@@ -1,5 +1,5 @@
 import { PATTERN_KINDS, Terms, type PatternKind, type RedactionKind } from "./detectors.js";
-import { addNote, Answers, apiOf, collectDeep, direction, mapDeep, type Direction, type Replacement } from "./transform.js";
+import { addNote, Answers, apiOf, collectDeep, direction, mapDeep, outward, type Direction, type Replacement } from "./transform.js";
 import { LITERAL_PLACEHOLDER, Vault, type Redaction } from "./vault.js";
 
 /**
@@ -47,8 +47,9 @@ const EDGES: Record<RedactionKind, { before: string; after: string }> = {
   secret: { before: "[A-Za-z0-9]", after: "[A-Za-z0-9]" },
   email: { before: "[A-Za-z0-9._%+\\-]", after: "[A-Za-z0-9\\-]" },
   ip: { before: "[0-9A-Za-z.]", after: "[0-9]|\\.\\d" },
-  card: { before: "[0-9A-Za-z]", after: "[0-9A-Za-z]" },
-  iban: { before: "[0-9A-Za-z]", after: "[0-9A-Za-z]" },
+  // A card number or an IBAN found once is replaced wherever it appears again, even inside a longer token.
+  card: { before: "[0-9]", after: "[0-9]" },
+  iban: { before: "[0-9]", after: "[0-9]" },
   term: { before: "[\\p{L}\\p{N}\\p{M}]", after: "[\\p{L}\\p{N}\\p{M}]" },
 };
 
@@ -74,7 +75,7 @@ export class Redactor {
     this.terms = this.matcher.list;
     this.fixed = options.replace ?? [];
     this.back = this.fixed.map(rule => ({ ...rule, from: rule.to, to: rule.from }));
-    this.out = direction(this.fixed);
+    this.out = outward(this.fixed);
     this.fixedAnswers = new Answers(direction(this.back));
   }
 
@@ -100,7 +101,7 @@ export class Redactor {
       if (vault.found.length) {
         const entries = vault.entries;
         // One pass for everything, so a value put in place is never replaced again.
-        out = direction([...this.fixed, ...entries.map(({ value, placeholder, kind }) => ({ from: value, to: placeholder, ...EDGES[kind] }))]);
+        out = outward([...this.fixed, ...entries.map(({ value, placeholder, kind }) => ({ from: value, to: placeholder, ...EDGES[kind] }))]);
         answers = new Answers(direction([...this.back, ...entries.map(({ value, placeholder }) => ({ from: placeholder, to: value }))]));
         redacted = vault.found;
       }
@@ -111,6 +112,6 @@ export class Redactor {
   }
 }
 
-export { Answers, StreamMap, TextMap, direction, type Direction, type Replacement } from "./transform.js";
+export { Answers, StreamMap, TextMap, direction, jsonForms, outward, type Direction, type Replacement } from "./transform.js";
 export { describeCounts, LITERAL_PLACEHOLDER, placeholderFor, REDACTION_NOTE, type Redaction } from "./vault.js";
 export { cardIssuer, findSensitive, IBAN_LENGTHS, ibanValid, luhn, PATTERN_KINDS, publicIp, sensitiveName, Terms, type Finding, type PatternKind, type RedactionKind } from "./detectors.js";

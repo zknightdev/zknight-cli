@@ -201,28 +201,58 @@ function cardGroups(groups: number[]): boolean {
   return groups.slice(0, -1).every(size => size === 4) && within(groups.at(-1)!, 1, 4);
 }
 
-/** 13 or more digits, plain or in groups split by one kind of separator, standing on their own. */
-const CARD_CANDIDATE = /(?<![0-9A-Za-z_.,+])\d(?:[ -]?\d){12,22}(?![0-9A-Za-z_]|[.,]\d)/g;
+/**
+ * A run of digit groups split by spaces (ordinary or no-break, one or more), hyphens or dots. It does not start inside
+ * a number, after `+` (a phone number) or after a digit and a decimal point.
+ */
+const DIGIT_RUN = /(?<![0-9+])(?<!\d[.,])\d+(?:(?:[ \u00a0\u202f]+|-|\.)\d+)*/g;
+const SEPARATOR = /([ \u00a0\u202f]+|-|\.)/;
+const separatorKind = (separator: string) => (/^[ \u00a0\u202f]+$/.test(separator) ? " " : separator);
+
+/** Whether the digits from group `first` to group `last` of a run are a card number, as printed. */
+function cardAt(groups: string[], separators: string[], first: number, last: number): boolean {
+  const kind = first < last ? separatorKind(separators[first]!) : null;
+  for (let at = first + 1; at < last; at++) if (separatorKind(separators[at]!) !== kind) return false;
+  // Not the decimals of a number, and not the whole part of one.
+  if (first > 0 && separators[first - 1] === "." && kind !== ".") return false;
+  if (last < groups.length - 1 && separators[last] === "." && kind !== ".") return false;
+  const kept = groups.slice(first, last + 1);
+  const digits = kept.join("");
+  return cardGroups(kept.map(group => group.length)) && cardIssuer(digits) !== null && luhn(digits) && !TEST_CARDS.has(digits) && !fillerDigits(digits);
+}
 
 function findCards(text: string, out: Finding[]) {
-  CARD_CANDIDATE.lastIndex = 0;
-  for (let match = CARD_CANDIDATE.exec(text); match; match = CARD_CANDIDATE.exec(text)) {
-    const candidate = match[0];
-    if (new Set(candidate.replace(/\d/g, "")).size > 1) continue;
-    const groups = candidate.split(/[ -]/).map(group => group.length);
-    // A card number followed by more groups (an expiry date, a code) is tried without them.
-    for (let count = groups.length; count >= 1; count--) {
-      const kept = groups.slice(0, count);
-      const length = kept.reduce((sum, size) => sum + size, 0) + count - 1;
-      const digits = candidate.slice(0, length).replace(/[ -]/g, "");
-      if (digits.length < 13) break;
-      if (digits.length <= 19 && cardGroups(kept) && cardIssuer(digits) && luhn(digits) && !TEST_CARDS.has(digits) && !fillerDigits(digits)) {
-        out.push({ start: match.index, end: match.index + length, kind: "card", label: "card number" });
-        break;
+  DIGIT_RUN.lastIndex = 0;
+  for (let match = DIGIT_RUN.exec(text); match; match = DIGIT_RUN.exec(text)) {
+    const end = match.index + match[0].length;
+    const parts = match[0].split(SEPARATOR);
+    const groups = parts.filter((_, index) => index % 2 === 0);
+    const separators = parts.filter((_, index) => index % 2 === 1);
+    const offsets: number[] = [];
+    for (let index = 0, at = match.index; index < parts.length; at += parts[index]!.length, index++) if (index % 2 === 0) offsets.push(at);
+    // The last group is left out when it runs on into a word or an identifier, or is the whole part of a decimal number.
+    if (/[A-Za-z_]/.test(text.charAt(end)) || /^[.,]\d/.test(text.slice(end, end + 2))) {
+      groups.pop();
+      separators.pop();
+    }
+    // Every card in the run, each the longest that starts at its group: a card after another number, two cards in a
+    // row, and a card followed by more groups (an expiry date, a code) are all found.
+    for (let first = 0; first < groups.length;) {
+      let found = -1;
+      for (let last = first, digits = 0; last < groups.length; last++) {
+        digits += groups[last]!.length;
+        if (digits > 19) break;
+        if (digits >= 13 && cardAt(groups, separators, first, last)) found = last;
       }
+      if (found < 0) {
+        first++;
+        continue;
+      }
+      out.push({ start: offsets[first]!, end: offsets[found]! + groups[found]!.length, kind: "card", label: "card number" });
+      first = found + 1;
     }
   }
-  CARD_CANDIDATE.lastIndex = 0;
+  DIGIT_RUN.lastIndex = 0;
 }
 
 // IBANs.
@@ -246,7 +276,7 @@ export const IBAN_LENGTHS: Readonly<Record<string, number>> = {
  * IBAN with its first four characters moved to the end, read as a number, leaves 1 when divided by 97.
  */
 export function ibanValid(iban: string): boolean {
-  const upper = iban.replace(/ /g, "").toUpperCase();
+  const upper = iban.replace(/[ \u00a0\u202f-]/g, "").toUpperCase();
   if (!/^[A-Z]{2}\d{2}[A-Z0-9]+$/.test(upper) || IBAN_LENGTHS[upper.slice(0, 2)] !== upper.length) return false;
   let remainder = 0;
   for (const char of upper.slice(4) + upper.slice(0, 4)) {
@@ -259,16 +289,20 @@ export function ibanValid(iban: string): boolean {
 /** A country code and two check digits, standing on their own: where an IBAN may start. */
 const IBAN_START = /(?<![0-9A-Za-z_])[A-Za-z]{2}\d{2}/g;
 const ALNUM = /^[0-9A-Za-z]$/;
+const IBAN_SEPARATORS = [" ", "\u00a0", "\u202f", "-"];
 
 /** The end of an IBAN of `length` characters at `start`, written whole or in groups of four, or -1. */
 function ibanEnd(text: string, start: number, length: number): number {
   const standsAlone = (end: number) => !/[0-9A-Za-z_]/.test(text.charAt(end));
   if (/^[0-9A-Za-z]+$/.test(text.slice(start, start + length)) && start + length <= text.length && standsAlone(start + length)) return start + length;
-  // The printed form: groups of four split by one space, the last group shorter when the length asks for it.
+  // The printed form: groups of four split by one kind of separator (a space, a no-break space or a hyphen), the last
+  // group shorter when the length asks for it.
+  const separator = text.charAt(start + 4);
+  if (!IBAN_SEPARATORS.includes(separator)) return -1;
   let at = start;
   for (let count = 0; count < length;) {
     if (count > 0) {
-      if (text.charAt(at) !== " ") return -1;
+      if (text.charAt(at) !== separator) return -1;
       at++;
     }
     const size = Math.min(4, length - count);
@@ -300,6 +334,10 @@ const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"
  * only as whole words (not inside a longer word; `_` counts as a break, so `ACME_KEY` holds `ACME`). A space in a
  * phrase matches any run of white space.
  */
+/** Each term as written, composed and decomposed (`ü` as one character or as `u` and a combining mark), longest first. */
+const forms = (terms: readonly string[]) =>
+  [...new Set(terms.flatMap(term => [term, term.normalize("NFC"), term.normalize("NFD")]))].sort((a, b) => b.length - a.length);
+
 export class Terms {
   readonly list: readonly string[];
   private readonly pattern: RegExp | null;
@@ -312,7 +350,7 @@ export class Terms {
     clean.sort((a, b) => b.length - a.length);
     this.list = clean;
     this.pattern = clean.length
-      ? new RegExp(`(?<![\\p{L}\\p{N}\\p{M}])(?:${clean.map(term => term.split(" ").map(escapeRegex).join("\\s+")).join("|")})(?![\\p{L}\\p{N}\\p{M}])`, "giu")
+      ? new RegExp(`(?<![\\p{L}\\p{N}\\p{M}])(?:${forms(clean).map(term => term.split(" ").map(escapeRegex).join("\\s+")).join("|")})(?![\\p{L}\\p{N}\\p{M}])`, "giu")
       : null;
   }
 

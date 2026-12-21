@@ -104,8 +104,52 @@ export const direction = (rules: readonly Replacement[]): Direction => ({
   json: new TextMap(rules.map(rule => ({ ...rule, from: inJson(rule.from), to: inJson(rule.to) }))),
 });
 
-/** Strings that hold JSON text: tool call arguments as sent and as streamed. */
+const hex = (char: string, upper: boolean) => {
+  const code = char.charCodeAt(0).toString(16).padStart(4, "0");
+  return `\\u${upper ? code.toUpperCase() : code}`;
+};
+
+/**
+ * Every way a JSON encoder may write `text` inside a string: as JavaScript does, with characters past ASCII escaped (in
+ * either case of hex, as Python and Java do), with `<`, `>` and `&` escaped (as Go does), and with `/` escaped (as PHP
+ * does).
+ */
+export function jsonForms(text: string): string[] {
+  const base = inJson(text);
+  const forms = new Set<string>();
+  for (const ascii of [base, base.replace(/[\u0080-\uffff]/g, char => hex(char, false)), base.replace(/[\u0080-\uffff]/g, char => hex(char, true))]) {
+    for (const html of [ascii, ascii.replace(/[<>&]/g, char => hex(char, false))]) {
+      forms.add(html);
+      forms.add(html.replace(/\//g, "\\/"));
+    }
+  }
+  return [...forms];
+}
+
+/**
+ * The direction for a request: every string is searched for each value as written and in each form a JSON encoder may
+ * give it, wherever the string sits, so a value is replaced in tool arguments, in pasted JSON and in plain text alike.
+ */
+export const outward = (rules: readonly Replacement[]): Direction => {
+  const all = new TextMap(rules.flatMap(rule => [rule, ...jsonForms(rule.from).map(from => ({ ...rule, from, to: inJson(rule.to) }))]));
+  return { text: all, json: all };
+};
+
+/** Strings that may hold JSON text: tool call arguments as sent and as streamed. */
 const jsonText = (key: string | undefined) => key === "arguments" || key === "partial_json";
+
+/** Whether a string is JSON text as a whole. */
+const isJson = (text: string) => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Object keys that read as field names (`role`, `input_schema`): left as they are, so a listed word never renames one. */
+const fieldName = (name: string) => /^[a-z][a-z0-9_]*$/.test(name);
 
 /** Fields that hold signed or encrypted data: never changed. */
 const opaque = (object: Record<string, unknown>, name: string) =>
@@ -113,13 +157,15 @@ const opaque = (object: Record<string, unknown>, name: string) =>
 
 /** Every string in a JSON value mapped. Strings that hold JSON text (tool arguments) use the JSON forms. */
 export function mapDeep(value: unknown, dir: Direction, key?: string): unknown {
-  if (typeof value === "string") return jsonText(key) ? dir.json.apply(value) : dir.text.apply(value);
+  if (typeof value === "string") return jsonText(key) && isJson(value) ? dir.json.apply(value) : dir.text.apply(value);
   if (Array.isArray(value)) return value.map(item => mapDeep(item, dir));
   if (value && typeof value === "object") {
     const object = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
     // Base64 attachments, signatures and encrypted reasoning are not text.
-    for (const [name, item] of Object.entries(object)) out[name] = opaque(object, name) ? item : mapDeep(item, dir, name);
+    for (const [name, item] of Object.entries(object)) {
+      out[fieldName(name) ? name : dir.text.apply(name)] = opaque(object, name) ? item : mapDeep(item, dir, name);
+    }
     return out;
   }
   return value;
@@ -160,7 +206,10 @@ export function collectDeep(value: unknown, vault: Vault, key?: string, top = fa
     const object = value as Record<string, unknown>;
     const names = Object.keys(object);
     if (top) names.sort((a, b) => rank(a) - rank(b));
-    for (const name of names) if (!opaque(object, name)) collectDeep(object[name], vault, name);
+    for (const name of names) {
+      if (!fieldName(name)) vault.collect(name);
+      if (!opaque(object, name)) collectDeep(object[name], vault, name);
+    }
   }
 }
 

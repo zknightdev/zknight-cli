@@ -76,6 +76,17 @@ describe("the client's redact option", () => {
     expect(JSON.parse(seen[2]!.body)).toEqual(question);
   });
 
+  it("keeps the client's other options when one request changes some", async () => {
+    const { seen, fetcher } = scripted(json(completion("a")), json(completion("b")));
+    const reported: string[] = [];
+    const client = new ZKnight({ apiKey: API_KEY, fetch: fetcher, redact: { terms: [TERM], onRedact: redacted => reported.push(...redacted.map(r => r.kind)) } });
+    await client.chat.completions.create(question, { redact: { kinds: ["card"] } });
+    expect(leaks(seen[0]!.body)).toEqual([IBAN]);
+    expect(reported).toEqual(["card", "term"]);
+    await client.chat.completions.create(question, { redact: { terms: [] } });
+    expect(leaks(seen[1]!.body)).toEqual([TERM]);
+  });
+
   it("sends the same redacted bytes on every retry", async () => {
     const { seen, fetcher } = scripted(json({ error: { message: "slow down", code: "rate_limited" } }, 429), json(completion("ok")));
     await new ZKnight({ apiKey: API_KEY, fetch: fetcher, redact: true, maxRetries: 1 }).chat.completions.create(question);

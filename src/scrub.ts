@@ -110,8 +110,10 @@ export class Scrubber {
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return unchanged;
 
-    const prepared = this.redactor.prepare(parsed as Record<string, unknown>, path);
-    removeIdentifiers(prepared.body);
+    // Identifiers go first, so a value in them that is never sent is not reported or given a placeholder.
+    const stripped = { ...(parsed as Record<string, unknown>) };
+    removeIdentifiers(stripped);
+    const prepared = this.redactor.prepare(stripped, path);
     const after = JSON.stringify(prepared.body);
     return { body: after === JSON.stringify(parsed) ? body : new TextEncoder().encode(after), answers: prepared.answers, redacted: prepared.redacted };
   }

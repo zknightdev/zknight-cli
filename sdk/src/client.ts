@@ -48,7 +48,7 @@ export type RequestOptions = {
   /** Sent as Idempotency-Key, the same on every retry. A fresh one is made for each POST when left out. */
   idempotencyKey?: string;
   headers?: Record<string, string>;
-  /** Redaction for this request: `false` turns it off, `true` uses the client's setting or the defaults, options replace it. */
+  /** Redaction for this request: `false` turns it off, `true` uses the client's setting or the defaults, and options change the fields they name in the client's setting. */
   redact?: boolean | RedactOptions;
 };
 
@@ -214,7 +214,8 @@ export class ZKnight {
     let chosen = this.redaction;
     if (setting === false) chosen = null;
     else if (setting === true) chosen = this.redaction ?? (this.defaultRedaction ??= redaction({}));
-    else if (setting) chosen = redaction(setting);
+    // Options for one request change only the fields they name; the rest come from the client's.
+    else if (setting) chosen = redaction({ ...this.redaction?.options, ...setting });
     if (!chosen) return null;
     const prepared = chosen.redactor.prepare(body as Record<string, unknown>, path);
     if (prepared.redacted.length) chosen.options.onRedact?.(prepared.redacted, { path });

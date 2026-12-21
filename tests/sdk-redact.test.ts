@@ -58,6 +58,22 @@ describe("card numbers", () => {
     expect(found(`${printed(CARDS.visa16)} 0427 123`)).toEqual([{ kind: "card", text: printed(CARDS.visa16) }]);
   });
 
+  it("finds a card after another number, two cards in a row, and a card after a label", () => {
+    const card = (text: string) => ({ kind: "card", text });
+    expect(found(`Total 100 ${CARDS.visa16}`)).toEqual([card(CARDS.visa16)]);
+    expect(found(`on 2024-05-12 ${CARDS.mastercard}`)).toEqual([card(CARDS.mastercard)]);
+    expect(found(`12345 ${printed(CARDS.visa16)}`)).toEqual([card(printed(CARDS.visa16))]);
+    expect(found(`${printed(CARDS.visa16)} ${printed(CARDS.mastercard)}`)).toEqual([card(printed(CARDS.visa16)), card(printed(CARDS.mastercard))]);
+    expect(found(`card_${CARDS.visa16} No.${CARDS.mastercard} id${CARDS.jcb}`)).toEqual([card(CARDS.visa16), card(CARDS.mastercard), card(CARDS.jcb)]);
+  });
+
+  it("finds cards grouped with dots, no-break spaces or double spaces", () => {
+    for (const separator of [".", "\u00a0", "  "]) {
+      const text = printed(CARDS.visa16).replace(/ /g, separator);
+      expect(found(`card ${text} end`)).toEqual([{ kind: "card", text }]);
+    }
+  });
+
   it("leaves numbers that fail Luhn, have no issuer prefix, or have the wrong length for their network", () => {
     expect(found("4500474395755130")).toEqual([]); // Luhn fails
     expect(found("9013962459571177 and 1777412154728030")).toEqual([]); // Luhn passes, no issuer
@@ -71,7 +87,8 @@ describe("card numbers", () => {
       "created_at 1734567890123 and snowflake 1137353799075116375",
       "call +1 415 555 0132 or +44 20 7946 0958 or 45 391 4880 3436 467",
       `ratio 0.${CARDS.visa16} and 1,${CARDS.visa16}`,
-      `sha a${CARDS.visa16}f and id_${CARDS.visa16} and ${CARDS.visa16}abc`,
+      `sha a${CARDS.visa16}f and ${CARDS.visa16}abc and ${CARDS.visa16}_old`,
+      `v1.${CARDS.visa16} and ${CARDS.visa16}.5 and ${CARDS.visa16},5`,
       "ISBN 978-3-16-148410-0 and 9783161484100",
       "mixed 4526-0181 5908 3012 and 4526 01815 9083 012",
     ].join("\n");
@@ -98,6 +115,10 @@ describe("IBANs", () => {
       expect(found(`send to ${printed(iban)}, thanks`)).toEqual([{ kind: "iban", text: printed(iban) }]);
     }
     expect(found("iban: de89 3704 0044 0532 0130 00")).toEqual([{ kind: "iban", text: "de89 3704 0044 0532 0130 00" }]);
+    for (const separator of ["-", "\u00a0"]) {
+      const text = printed(IBANS.DE).replace(/ /g, separator);
+      expect(found(`to ${text}.`)).toEqual([{ kind: "iban", text }]);
+    }
   });
 
   it("knows every country's length and checks it", () => {
@@ -128,6 +149,12 @@ describe("listed terms", () => {
     expect(found("ACME corp signed. Acme\nCorp too.", terms).map(f => f.text)).toEqual(["ACME corp", "Acme\nCorp"]);
     expect(found("falcon_api, FALCON-v2 and Project Falcon", terms).map(f => f.text)).toEqual(["falcon", "FALCON", "Falcon"]);
     expect(found("Falconer and SuperFalcon", terms)).toEqual([]);
+  });
+
+  it("matches a term written composed or decomposed", () => {
+    const decomposed = "Mu\u0308ller GmbH";
+    expect(found(`Pay ${decomposed} today`, ["Müller GmbH"]).map(f => f.text)).toEqual([decomposed]);
+    expect(found("Pay Müller GmbH today", [decomposed]).map(f => f.text)).toEqual(["Müller GmbH"]);
   });
 
   it("matches Unicode words and regex characters as written", () => {
@@ -223,6 +250,48 @@ describe("the redactor", () => {
     const prepared = redactor.prepare({ messages: [{ role: "assistant", tool_calls: [{ id: "c", type: "function", function: { name: "pay", arguments: args } }] }] }, "/chat/completions");
     const sent = (prepared.body.messages as { tool_calls?: { function: { arguments: string } }[] }[]).find(m => m.tool_calls)!;
     expect(JSON.parse(sent.tool_calls![0]!.function.arguments)).toEqual({ to: "[REDACTED_IBAN_1]", memo: "[REDACTED_TERM_1]\ninvoice" });
+  });
+
+  it("replaces a value found once wherever it appears again, even inside a longer token", () => {
+    const prepared = redactor.prepare({ messages: [{ role: "user", content: `my card ${CARDS.visa16} and again cc${CARDS.visa16}x` }] }, "/v1/messages");
+    expect((prepared.body.messages as { content: string }[])[0]!.content).toBe("my card [REDACTED_CARD_1] and again cc[REDACTED_CARD_1]x");
+  });
+
+  it("replaces values in every form a JSON encoder writes them in tool arguments", () => {
+    const terms = new Redactor({ terms: ["Müller GmbH", "Acme/Labs", "R&D <West>"] });
+    const encoded = [
+      '{"company":"M\\u00fcller GmbH"}', // Python's json.dumps
+      '{"company":"M\\u00FCller GmbH"}',
+      '{"team":"Acme\\/Labs"}', // PHP
+      '{"team":"R\\u0026D \\u003cWest\\u003e"}', // Go
+    ];
+    for (const args of encoded) {
+      const prepared = terms.prepare({ messages: [{ role: "assistant", tool_calls: [{ id: "c", type: "function", function: { name: "f", arguments: args } }] }] }, "/chat/completions");
+      const sent = JSON.stringify(prepared.body);
+      expect(prepared.redacted, args).toHaveLength(1);
+      expect(JSON.parse(JSON.parse(sent).messages.at(-1).tool_calls[0].function.arguments), args).toEqual(expect.objectContaining({}));
+      for (const value of ["Müller", "u00fcller", "u00FCller", "Acme", "R&D", "u0026D"]) expect(sent, args).not.toContain(value);
+    }
+  });
+
+  it("treats a field named arguments as JSON only when it holds JSON", () => {
+    const quoted = new Redactor({ terms: ['Acme "Labs"'] });
+    const prepared = quoted.prepare({ messages: [{ role: "assistant", content: [{ type: "tool_use", id: "t", name: "f", input: { arguments: 'see Acme "Labs" here' } }] }] }, "/v1/messages");
+    expect(JSON.stringify(prepared.body)).not.toContain("Acme");
+    expect(prepared.answers.restore({ input: { arguments: "[REDACTED_TERM_1]" } })).toEqual({ input: { arguments: 'Acme "Labs"' } });
+    expect(prepared.answers.restore({ arguments: '{"x":"[REDACTED_TERM_1]"}' })).toEqual({ arguments: '{"x":"Acme \\"Labs\\""}' });
+  });
+
+  it("replaces values in object keys, and leaves keys that read as field names", () => {
+    const prepared = new Redactor({ terms: ["content"] }).prepare(
+      { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "the content" }] }], metadata: { "ops@acme-corp.io": "owner" } },
+      "/v1/messages",
+    );
+    const sent = JSON.stringify(prepared.body);
+    expect(sent).not.toContain("ops@acme-corp.io");
+    expect(sent).toContain('"content":"the [REDACTED_TERM_1]"');
+    expect(prepared.body.metadata).toEqual({ "[REDACTED_EMAIL_1]": "owner" });
+    expect(prepared.answers.restore({ input: { "[REDACTED_EMAIL_1]": 1 } })).toEqual({ input: { "ops@acme-corp.io": 1 } });
   });
 
   it("is the same set of kinds the note names", () => {
