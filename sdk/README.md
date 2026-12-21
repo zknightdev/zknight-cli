@@ -1,17 +1,17 @@
-# @zknight/sdk
+# zknight-sdk
 
-A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `@zknight/sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key.
+A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `zknight-sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key.
 
 Node.js 20.11 or later. The main entry point has no Node.js imports and needs only `fetch` and Web Crypto; the relay entry point needs Node.js.
 
 ```bash
-npm install @zknight/sdk
+npm install zknight-sdk
 ```
 
 ## Call the API
 
 ```ts
-import { ZKnight } from "@zknight/sdk";
+import { ZKnight } from "zknight-sdk";
 
 const client = new ZKnight(); // reads ZKNIGHT_API_KEY
 
@@ -74,8 +74,8 @@ Retries wait for `Retry-After` when the API sends it, else back off exponentiall
 ## Through the relay, paid with credit tokens
 
 ```ts
-import { ZKnight } from "@zknight/sdk";
-import { relay } from "@zknight/sdk/relay";
+import { ZKnight } from "zknight-sdk";
+import { relay } from "zknight-sdk/relay";
 
 const sealed = relay(); // pays with credit tokens by default
 await sealed.wallet.buy({ usd: "5", apiKey: process.env.ZKNIGHT_API_KEY }); // once; spends organization credit

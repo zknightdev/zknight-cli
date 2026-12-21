@@ -1,7 +1,7 @@
 import {
   APIConnectionError, AuthenticationError, ConflictError, InvalidKeyFormatError, NotFoundError, PaymentRequiredError, RateLimitError, ZKnight, parseKey,
-} from "@zknight/sdk";
-import { RelayError } from "@zknight/sdk/relay";
+} from "zknight-sdk";
+import { RelayError } from "zknight-sdk/relay";
 import { describe, expect, it } from "vitest";
 import { API_KEY } from "./support/fake-gateway.js";
 

@@ -1,5 +1,5 @@
 /**
- * @zknight/sdk: a typed client for ZKnight API v1. The relay and credit-token path is in `@zknight/sdk/relay`.
+ * zknight-sdk: a typed client for ZKnight API v1. The relay and credit-token path is in `zknight-sdk/relay`.
  */
 export { ANTHROPIC_VERSION, DEFAULT_BASE_URL, ListPromise, ZKnight, type ClientOptions, type FetchLike, type RequestOptions } from "./client.js";
 export {

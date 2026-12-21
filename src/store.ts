@@ -1,4 +1,4 @@
-import { FileStore, defaultHome } from "@zknight/sdk/relay";
+import { FileStore, defaultHome } from "zknight-sdk/relay";
 
 /**
  * The CLI's files: $ZKNIGHT_HOME, else $XDG_CONFIG_HOME/zknight, else ~/.config/zknight. The folder is created with

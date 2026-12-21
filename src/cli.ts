@@ -3,10 +3,10 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
-import { parseDirectory, valueNanos } from "@zknight/sdk/protocol/tokens";
+import { parseDirectory, valueNanos } from "zknight-sdk/protocol/tokens";
 import {
   Payments, Pricing, Transport, nanosFromUsd, pendingValue, readJsonBody, readPins, sha256Hex, unitsFromUsd, walletValue, writePins,
-} from "@zknight/sdk/relay";
+} from "zknight-sdk/relay";
 import { listKeys, loginWithDevice, loginWithKey, logout, revokeKey, rotateKey, whoami, type Io } from "./account.js";
 import { API_ORIGIN, apiKey, loadConfig, proxySecret, relayUrl, saveConfig } from "./config.js";
 import { startProxy } from "./proxy.js";

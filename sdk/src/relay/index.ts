@@ -9,12 +9,12 @@ import type { Store } from "./store.js";
 import { DEFAULT_RELAY_URL, Transport } from "./transport.js";
 
 /**
- * @zknight/sdk/relay: send API requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid
+ * zknight-sdk/relay: send API requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid
  * with blind-signature credit tokens in place of an API key. Node.js 20.11 or later.
  *
  * ```ts
- * import { ZKnight } from "@zknight/sdk";
- * import { relay } from "@zknight/sdk/relay";
+ * import { ZKnight } from "zknight-sdk";
+ * import { relay } from "zknight-sdk/relay";
  *
  * const sealed = relay();
  * await sealed.wallet.buy({ usd: "5", apiKey: process.env.ZKNIGHT_API_KEY });

@@ -1,4 +1,4 @@
-import { parseKey } from "@zknight/sdk";
+import { parseKey } from "zknight-sdk";
 import { consoleUrl, loadConfig, saveConfig, type Config } from "./config.js";
 import { ConsoleClient, ConsoleError, pollDevice, startDevice, type ApiKey, type Grant } from "./console.js";
 import { home } from "./store.js";

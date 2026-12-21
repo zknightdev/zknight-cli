@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { API_ORIGIN, DEFAULT_RELAY_URL } from "@zknight/sdk/relay";
+import { API_ORIGIN, DEFAULT_RELAY_URL } from "zknight-sdk/relay";
 import { files } from "./store.js";
 
 export { API_ORIGIN };

@@ -20,7 +20,7 @@ export type ClientOptions = {
   /** Defaults to ZKNIGHT_BASE_URL, else https://api.zknight.run/v1. */
   baseURL?: string;
   /**
-   * Send every request sealed through the Oblivious HTTP relay, from `relay()` in `@zknight/sdk/relay`. The relay
+   * Send every request sealed through the Oblivious HTTP relay, from `relay()` in `zknight-sdk/relay`. The relay
    * pays with credit tokens or with its own key; this client then sends no key of its own.
    */
   relay?: { fetch: FetchLike };

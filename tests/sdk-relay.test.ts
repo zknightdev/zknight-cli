@@ -1,8 +1,8 @@
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PaymentRequiredError, ZKnight } from "@zknight/sdk";
-import { FileStore, KeyChangedError, MemoryStore, relay } from "@zknight/sdk/relay";
+import { PaymentRequiredError, ZKnight } from "zknight-sdk";
+import { FileStore, KeyChangedError, MemoryStore, relay } from "zknight-sdk/relay";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { API_KEY, RELAY, fakeGateway } from "./support/fake-gateway.js";
 

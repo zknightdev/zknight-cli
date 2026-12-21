@@ -34,14 +34,14 @@
     "device-flow"
   ],
   "scripts": {
-    "build": "npm run build -w @zknight/sdk && tsc -p tsconfig.build.json",
+    "build": "npm run build -w zknight-sdk && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && tsc --noEmit -p relay",
     "test": "vitest run",
     "check": "npm run typecheck && npm test && npm run build",
     "prepublishOnly": "npm run check"
   },
   "dependencies": {
-    "@zknight/sdk": "0.1.0"
+    "zknight-sdk": "0.1.0"
   },
   "devDependencies": {
     "@cloudflare/privacypass-ts": "0.9.0",

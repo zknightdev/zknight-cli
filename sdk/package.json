@@ -1,5 +1,5 @@
 {
-  "name": "@zknight/sdk",
+  "name": "zknight-sdk",
   "version": "0.1.0",
   "description": "Typed TypeScript client for the ZKnight API, with an optional path that seals requests through an Oblivious HTTP relay and pays with blind-signature credit tokens.",
   "license": "MIT",

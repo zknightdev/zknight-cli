@@ -8,7 +8,7 @@ your tool ──▶ zknight proxy (127.0.0.1) ──▶ relay (Cloudflare) ─�
               attaches tokens               not the content         not your address or account
 ```
 
-This repository holds the CLI, the relay and the TypeScript SDK, [`@zknight/sdk`](sdk), which the CLI is built on. The gateway half runs in the ZKnight API; its protocol code is the same as [`sdk/src/protocol`](sdk/src/protocol).
+This repository holds the CLI, the relay and the TypeScript SDK, [`zknight-sdk`](sdk), which the CLI is built on. The gateway half runs in the ZKnight API; its protocol code is the same as [`sdk/src/protocol`](sdk/src/protocol).
 
 ## What it uses
 

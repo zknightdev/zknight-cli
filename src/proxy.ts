@@ -1,8 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { NoTokensError, Sender, readText, type InnerResponse, type Payments, type Pricing, type Transport } from "@zknight/sdk/relay";
-import type { Fields } from "@zknight/sdk/protocol/bhttp";
+import { NoTokensError, Sender, readText, type InnerResponse, type Payments, type Pricing, type Transport } from "zknight-sdk/relay";
+import type { Fields } from "zknight-sdk/protocol/bhttp";
 import { describeCounts } from "./redact.js";
 import type { Answers, Scrubber } from "./scrub.js";
 
