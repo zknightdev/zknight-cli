@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -68,14 +68,33 @@ describe("zknight login", () => {
     expect(io.lines[0]).toBe(`Your code: ${USER_CODE}`);
     // The page is built from the console URL, never taken from the answer.
     expect(io.opened).toEqual([`${CONSOLE}/cli?code=${USER_CODE}`]);
-    // Every 5 s, 10 s after slow_down, then the console's interval again.
-    expect(io.slept).toEqual([5000, 10000, 5000]);
+    // Every 5 s, then 10 s from the slow_down on.
+    expect(io.slept).toEqual([5000, 10000, 10000]);
     const saved = await config();
     expect(saved).toMatchObject({ apiKey: grant.apiKey, loginKeyId: grant.key.id, org: "acme", session: { token: fake.state.session, expiresAt: "2027-03-21T00:00:00.000Z" } });
     expect((await stat(join(dir, "config.json"))).mode & 0o777).toBe(0o600);
     expect(io.lines.join("\n")).toContain("Signed in to Acme (acme) as developer.");
     expect(io.lines.join("\n")).not.toContain(grant.apiKey);
     expect(io.lines.join("\n")).not.toContain(fake.state.session!);
+  });
+
+  it("never polls faster than a slow_down asked, even if a later answer names a shorter interval", async () => {
+    fake.state.slowDowns = 1;
+    const io = terminal({
+      onSleep: count => {
+        if (count === 2) fake.state.interval = 5;
+        if (count === 4) fake.state.decision = "approve";
+      },
+    });
+    await loginWithDevice(io, { browser: false });
+    expect(io.slept).toEqual([5000, 10000, 10000, 10000]);
+  });
+
+  it("keeps waiting through 5xx pages from the edge while the person approves", async () => {
+    fake.state.edgeErrors = 2;
+    const { io } = await signIn();
+    expect(io.notes.filter(note => note.startsWith("Could not reach the console"))).toHaveLength(1);
+    expect(await config()).toMatchObject({ org: "acme" });
   });
 
   it("opens no browser without a terminal or with --no-browser, and prints the URL", async () => {
@@ -137,6 +156,21 @@ describe("zknight keys", () => {
     expect(io.lines.at(-1)).toContain("keeps working for 1h");
   });
 
+  it("shows the CLI's own new secret once if it cannot save it, so a rotation never loses it", async () => {
+    const { grant } = await signIn();
+    await chmod(dir, 0o500);
+    const io = terminal();
+    try {
+      await expect(rotateKey(io, grant.key.id, { overlap: "0", json: false })).rejects.toThrow("Could not save config.json");
+    } finally {
+      await chmod(dir, 0o700);
+    }
+    const secret = fake.state.keys[0]!.secret;
+    expect(secret).not.toBe(grant.apiKey);
+    expect(io.lines).toContain(secret);
+    expect(io.lines.at(-1)).toContain("stopped working now");
+  });
+
   it("passes on the console's refusal for a key it may not manage", async () => {
     await signIn();
     fake.addKey("someone-else");
@@ -181,12 +215,15 @@ describe("zknight keys", () => {
 });
 
 describe("zknight logout and whoami", () => {
-  it("whoami shows the session and organizations", async () => {
+  it("whoami shows the session and the one organization it manages keys in", async () => {
     await signIn();
     const io = terminal();
     await whoami(io, { json: false });
     expect(io.lines[0]).toContain("session until 2027-03-21");
-    expect(io.lines.at(-1)).toContain("acme");
+    expect(io.lines[1]).toBe("Organization: Acme (acme), as developer. The session manages keys there only.");
+    const json = terminal();
+    await whoami(json, { json: true });
+    expect(JSON.parse(json.lines[0]!)).toMatchObject({ signed_in: true, org: { handle: "acme", role: "developer" } });
   });
 
   it("revokes the key login created, ends the session and forgets both, keeping the wallet", async () => {

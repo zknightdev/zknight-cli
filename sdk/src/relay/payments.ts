@@ -113,7 +113,7 @@ export class Payments {
     if (!this.issuer) {
       this.issuer = (async () => {
         const response = await this.transport.fetcher(`${this.transport.relayUrl}/token-keys`, { headers: { accept: "application/private-token-issuer-directory" } });
-        if (!response.ok) throw new RelayError(response.status, `The relay did not return the token issuer's keys (HTTP ${response.status}).`);
+        if (!response.ok) throw RelayError.fromStatus(response.status, `The relay did not return the token issuer's keys (HTTP ${response.status}).`);
         const keys = parseDirectory(await response.json());
         if (this.transport.pin) {
           const ids = keys.map(key => Buffer.from(key.publicKey.id).toString("hex"));

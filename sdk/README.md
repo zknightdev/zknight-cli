@@ -69,7 +69,7 @@ Errors from the API are thrown as `APIError` subclasses with the gateway's stabl
 | `InternalServerError` | 5xx | 500, 502, 503 and 504 |
 | `APIConnectionError`, `APITimeoutError` | no answer | yes |
 
-Retries wait for `Retry-After` when the API sends it, else back off exponentially, and send the same `Idempotency-Key` every time, so a retried request is charged once. The default is 2 retries; set `maxRetries` on the client or per request. Error codes are listed at https://docs.zknight.run/api-reference/errors.
+Retries wait for `Retry-After` when the API sends it, else back off exponentially, and send the same `Idempotency-Key` every time, so a retried request is charged once. A `Retry-After` longer than a minute is not waited for: the error comes back to you with the header. A connection cut in the middle of a stream is thrown as `APIConnectionError`. The default is 2 retries; set `maxRetries` on the client or per request. Error codes are listed at https://docs.zknight.run/api-reference/errors.
 
 ## Through the relay, paid with credit tokens
 
@@ -96,7 +96,9 @@ Each request is sealed to the gateway's published key (Oblivious HTTP, RFC 9458)
 | `pin` | `true` | Pin the gateway's keys on first use and throw `KeyChangedError` if they change. |
 | `relayUrl` | ZKnight's public relay | Or `ZKNIGHT_RELAY_URL`. |
 
-An empty wallet answers 402 with the code `no_tokens`. `sealed.fetch` is a plain fetch for `https://api.zknight.run/v1/...` URLs, so other HTTP clients that take a fetch can use the relay too.
+An empty wallet answers 402 with the code `no_tokens`. A failure of the relay itself is thrown as `RelayError` with its HTTP `status`; only 429 and 5xx from the relay are retried, since each attempt on the token path sets tokens aside again.
+
+Read every paid stream to its end, or call `stream.abort()`: the change is collected when the stream ends. A stream left unread keeps its tokens pending until a later run collects the change. `sealed.fetch` is a plain fetch for `https://api.zknight.run/v1/...` URLs, so other HTTP clients that take a fetch can use the relay too.
 
 What the relay path does not hide: one team runs both the relay and the gateway, on separate providers; timing and size can still link requests; and the model provider sees each prompt. Details: https://docs.zknight.run/privacy/overview
 

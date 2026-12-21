@@ -53,16 +53,27 @@ function retryable(status: number, code: string | null): boolean {
   return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
 }
 
-/** Retry-After in seconds or as an HTTP date, at most a minute; else exponential backoff with jitter. */
-function retryDelay(headers: Headers | null, attempt: number): number {
+/** The longest Retry-After the client waits for by itself. A longer one is handed back to the caller as the error. */
+const MAX_RETRY_AFTER_MS = 60_000;
+
+/**
+ * How long to wait before the next attempt: Retry-After in seconds or as an HTTP date, else exponential backoff with
+ * jitter. Null when Retry-After asks for more than a minute: retrying sooner would only fail again, so the error goes
+ * back to the caller, with the header, to wait or give up.
+ */
+function retryDelay(headers: Headers | null, attempt: number): number | null {
   const header = headers?.get("retry-after");
   if (header) {
     const seconds = Number(header);
     const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
-    if (Number.isFinite(ms) && ms >= 0 && ms <= 60_000) return ms;
+    if (Number.isFinite(ms)) return ms > MAX_RETRY_AFTER_MS ? null : Math.max(0, ms);
   }
   return Math.min(500 * 2 ** attempt, 8_000) * (1 - Math.random() * 0.25);
 }
+
+/** An error from the relay path that says another attempt can help (`retryable: true`), such as a relay 503. */
+const retryableFailure = (error: unknown) =>
+  error instanceof ZKnightError && (error as { retryable?: unknown }).retryable === true;
 
 function validBaseUrl(value: string): string {
   let url: URL;
@@ -240,8 +251,8 @@ export class ZKnight {
         done();
         if (options.signal?.aborted) throw new APIUserAbortError();
         const failure = timedOut() ? new APITimeoutError(timeout) : error instanceof ZKnightError ? error : new APIConnectionError(undefined, { cause: error });
-        if (failure instanceof APIConnectionError && attempt < maxRetries) {
-          await sleep(retryDelay(null, attempt));
+        if ((failure instanceof APIConnectionError || retryableFailure(failure)) && attempt < maxRetries) {
+          await sleep(retryDelay(null, attempt) ?? 0);
           continue;
         }
         throw failure;
@@ -257,8 +268,9 @@ export class ZKnight {
         parsed = undefined;
       }
       const error = APIError.from(response.status, parsed, response.headers);
-      if (attempt < maxRetries && retryable(response.status, error.code)) {
-        await sleep(retryDelay(response.headers, attempt));
+      const delay = retryDelay(response.headers, attempt);
+      if (attempt < maxRetries && retryable(response.status, error.code) && delay !== null) {
+        await sleep(delay);
         continue;
       }
       throw error;

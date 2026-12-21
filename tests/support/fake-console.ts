@@ -20,12 +20,16 @@ export function fakeConsole() {
     decision: "pending" as "pending" | "approve" | "deny",
     /** Polls that answer slow_down before the decision is read. */
     slowDowns: 0,
+    /** Polls that fail at the edge with a 502 HTML page, as a proxy in front of the console would. */
+    edgeErrors: 0,
+    /** The poll interval the console asks for: 5 s, plus 5 s for every slow_down, as the real one keeps it. */
+    interval: 5,
     polls: 0,
     deviceCode: "",
     session: null as string | null,
     sessionEnded: false,
     keys: [] as Key[],
-    orgs: [{ handle: "acme", name: "Acme", kind: "team", role: "developer" }],
+    org: { handle: "acme", name: "Acme", kind: "team", role: "developer" },
     calls: [] as string[],
   };
 
@@ -51,13 +55,18 @@ export function fakeConsole() {
     }
     if (path === "/api/cli/token") {
       state.polls++;
+      if (state.edgeErrors > 0) {
+        state.edgeErrors--;
+        return new Response("<html><body>502 Bad Gateway</body></html>", { status: 502, headers: { "content-type": "text/html" } });
+      }
       if (body.grant_type !== "urn:ietf:params:oauth:grant-type:device_code" || body.device_code !== state.deviceCode) return reply(400, { error: "invalid_grant" });
       if (state.slowDowns > 0) {
         state.slowDowns--;
-        return reply(400, { error: "slow_down", interval: 10 });
+        state.interval = Math.min(state.interval + 5, 60);
+        return reply(400, { error: "slow_down", interval: state.interval });
       }
-      if (state.decision === "deny") return reply(400, { error: "access_denied", interval: 5 });
-      if (state.decision === "pending") return reply(400, { error: "authorization_pending", interval: 5 });
+      if (state.decision === "deny") return reply(400, { error: "access_denied", interval: state.interval });
+      if (state.decision === "pending") return reply(400, { error: "authorization_pending", interval: state.interval });
       const key: Key = { id: randomUUID(), name: "CLI 2026-12-21", status: "active", secret: newKey(), createdByYou: true };
       state.keys.push(key);
       state.session = `zks_${randomBytes(32).toString("base64url")}`;
@@ -75,13 +84,14 @@ export function fakeConsole() {
     if (!state.session || state.sessionEnded || request.headers.get("authorization") !== `Bearer ${state.session}`) {
       return reply(401, { error: { code: "invalid_session", message: "Sign in again." } });
     }
-    if (path === "/api/cli/me") return reply(200, { session: { expires_at: "2027-03-21T00:00:00.000Z", label: "CLI 2026-12-21" }, orgs: state.orgs });
+    if (path === "/api/cli/me") return reply(200, { session: { expires_at: "2027-03-21T00:00:00.000Z", label: "CLI 2026-12-21" }, org: state.org });
     if (path === "/api/cli/logout") {
       state.sessionEnded = true;
       return reply(200, { signed_out: true });
     }
     const match = /^\/api\/cli\/orgs\/([^/]+)\/keys(?:\/([^/]+)\/(rotate|revoke))?$/.exec(path);
-    if (!match || match[1] !== "acme") return reply(404, { error: { code: "not_found", message: "No such organization." } });
+    // A session reaches only the organization its sign-in was approved for.
+    if (!match || match[1] !== state.org.handle) return reply(404, { error: { code: "not_found", message: "No such organization." } });
     if (!match[2]) return reply(200, { org: { handle: "acme", name: "Acme", role: "developer" }, keys: state.keys.map(keyJson) });
     const key = state.keys.find(item => item.id === match[2]);
     if (!key) return reply(404, { error: { code: "not_found", message: "No such key." } });

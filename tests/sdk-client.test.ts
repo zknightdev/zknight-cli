@@ -1,6 +1,7 @@
 import {
   APIConnectionError, AuthenticationError, ConflictError, InvalidKeyFormatError, NotFoundError, PaymentRequiredError, RateLimitError, ZKnight, parseKey,
 } from "@zknight/sdk";
+import { RelayError } from "@zknight/sdk/relay";
 import { describe, expect, it } from "vitest";
 import { API_KEY } from "./support/fake-gateway.js";
 
@@ -146,6 +147,29 @@ describe("errors", () => {
     expect(error).toBeInstanceOf(APIConnectionError);
     expect((error as APIConnectionError).cause).toBeInstanceOf(TypeError);
   });
+
+  it("hand a Retry-After longer than a minute back to the caller instead of retrying early", async () => {
+    const { seen, fetcher } = scripted(json(429, { error: { message: "Slow down.", code: "rate_limited" } }, { "retry-after": "120" }));
+    const error = await new ZKnight({ apiKey: API_KEY, fetch: fetcher }).chat.completions.create(chat).then(() => null, (failure: unknown) => failure);
+    expect(error).toBeInstanceOf(RateLimitError);
+    expect((error as RateLimitError).headers?.get("retry-after")).toBe("120");
+    expect(seen).toHaveLength(1);
+  });
+
+  it("retry a relay failure only when the relay's status says another attempt can help", async () => {
+    const final = scripted(RelayError.fromStatus(413, "The relay answered HTTP 413"));
+    await expect(new ZKnight({ apiKey: API_KEY, fetch: final.fetcher }).chat.completions.create(chat)).rejects.toMatchObject({ name: "RelayError", status: 413 });
+    expect(final.seen).toHaveLength(1);
+
+    const malformed = scripted(new RelayError(502, "The relay's answer is not a chunked Oblivious HTTP response."));
+    await expect(new ZKnight({ apiKey: API_KEY, fetch: malformed.fetcher }).models.list()).rejects.toBeInstanceOf(RelayError);
+    expect(malformed.seen).toHaveLength(1);
+
+    const busy = scripted(RelayError.fromStatus(503, "The relay answered HTTP 503"), json(200, completion));
+    expect((await new ZKnight({ apiKey: API_KEY, fetch: busy.fetcher }).chat.completions.create(chat)).id).toBe("chatcmpl_1");
+    expect(busy.seen).toHaveLength(2);
+    expect(busy.seen[0]!.headers.get("idempotency-key")).toBe(busy.seen[1]!.headers.get("idempotency-key"));
+  });
 });
 
 describe("streams", () => {
@@ -187,5 +211,26 @@ describe("streams", () => {
     const { fetcher } = scripted(new Response(stream, { headers: { "content-type": "text/event-stream" } }));
     const events = await (await new ZKnight({ apiKey: API_KEY, fetch: fetcher }).responses.create({ model: chat.model, input: "Hi", stream: true })).toArray();
     expect(events.map(event => event.type)).toEqual(["response.output_text.delta", "response.completed"]);
+  });
+
+  it("report a connection cut mid-stream as a connection error", async () => {
+    const first = new TextEncoder().encode('data: {"id":"c1","choices":[{"index":0,"delta":{"content":"Hi"}}]}\n\n');
+    let sent = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(first);
+        } else controller.error(new TypeError("terminated"));
+      },
+    });
+    const { fetcher } = scripted(new Response(stream, { headers: { "content-type": "text/event-stream" } }));
+    const chunks: unknown[] = [];
+    const error = await (async () => {
+      for await (const chunk of await new ZKnight({ apiKey: API_KEY, fetch: fetcher }).chat.completions.create({ ...chat, stream: true })) chunks.push(chunk);
+    })().then(() => null, (failure: unknown) => failure);
+    expect(chunks).toHaveLength(1);
+    expect(error).toBeInstanceOf(APIConnectionError);
+    expect((error as APIConnectionError).cause).toBeInstanceOf(TypeError);
   });
 });

@@ -14,9 +14,23 @@ export const DEFAULT_RELAY_URL = "https://zknight-relay.zknight.workers.dev";
 export type InnerRequest = { method: string; path: string; headers: Fields; body?: Uint8Array };
 export type InnerResponse = { status: number; headers: Fields; header(name: string): string | null; body: ReadableStream<Uint8Array> };
 
-export class RelayError extends Error {
-  constructor(readonly status: number, message: string) {
+/** Statuses from the relay that another attempt can fix: overload, rate limits and gateway hiccups. */
+const RETRYABLE_RELAY_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+/**
+ * The relay, or the sealed answer behind it, failed. `retryable` is true only for a relay HTTP status that another
+ * attempt can fix; a malformed answer or a refusal such as 413 is final. Each retry on the token path reserves tokens
+ * again, so final failures must not be retried.
+ */
+export class RelayError extends ZKnightError {
+  override name = "RelayError";
+  constructor(readonly status: number, message: string, readonly retryable = false) {
     super(message);
+  }
+
+  /** A failure answered by the relay itself, retryable when its status says so. */
+  static fromStatus(status: number, message: string): RelayError {
+    return new RelayError(status, message, RETRYABLE_RELAY_STATUSES.has(status));
   }
 }
 
@@ -68,7 +82,7 @@ export class Transport {
     const response = await this.fetcher(`${this.relayUrl}/ohttp-keys`, { headers: { accept: mediaTypes.keys } });
     const type = response.headers.get("content-type") ?? "";
     if (!response.ok || !type.startsWith(mediaTypes.keys)) {
-      throw new RelayError(response.status, `The relay did not return the gateway's key configuration (HTTP ${response.status}).`);
+      throw RelayError.fromStatus(response.status, `The relay did not return the gateway's key configuration (HTTP ${response.status}).`);
     }
     return new Uint8Array(await response.arrayBuffer());
   }
@@ -127,7 +141,7 @@ export class Transport {
       }
       if (outer.status !== 200 || !outer.body) {
         const text = await outer.text().catch(() => "");
-        throw new RelayError(outer.status, `The relay answered HTTP ${outer.status}${text ? `: ${text.slice(0, 300)}` : ""}`);
+        throw RelayError.fromStatus(outer.status, `The relay answered HTTP ${outer.status}${text ? `: ${text.slice(0, 300)}` : ""}`);
       }
       if (!(outer.headers.get("content-type") ?? "").startsWith(mediaTypes.chunkedResponse)) {
         await outer.body.cancel();

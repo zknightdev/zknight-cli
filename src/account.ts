@@ -44,12 +44,9 @@ async function client(io: Io) {
   return { config, api: new ConsoleClient(consoleUrl(), token, io.fetch) };
 }
 
-async function orgOf(api: ConsoleClient, config: Config, flag?: string): Promise<string> {
-  if (flag) return flag;
-  if (config.org) return config.org;
-  const { orgs } = await api.me();
-  if (orgs.length === 1) return orgs[0]!.handle;
-  throw new Error(`Say which organization with --org: ${orgs.map(org => org.handle).join(", ")}.`);
+/** The organization the session was approved for: it reaches no other. */
+async function orgOf(api: ConsoleClient, config: Config): Promise<string> {
+  return config.org ?? (await api.me()).org.handle;
 }
 
 /** A key by its full ID, its exact name, or a unique ID prefix of at least 6 characters. */
@@ -94,8 +91,9 @@ export async function loginWithDevice(io: Io, options: { browser: boolean }): Pr
     try {
       poll = await pollDevice(base, start.deviceCode, io.fetch);
     } catch (error) {
-      if (error instanceof ConsoleError) throw error;
-      // The network, not the console: keep waiting until the code expires.
+      // A refusal from the console ends the sign-in. The network, a timeout or a 5xx from the edge does not: keep
+      // waiting until the code expires, since the person may be approving right now.
+      if (error instanceof ConsoleError && error.status < 500) throw error;
       if (!warned) io.note(`Could not reach the console (${error instanceof Error ? error.message : "error"}); still trying.`);
       warned = true;
       continue;
@@ -116,7 +114,9 @@ export async function loginWithDevice(io: Io, options: { browser: boolean }): Pr
       io.out("Next: `zknight tokens buy --usd 5`, then `zknight proxy`. `zknight keys list` shows your keys.");
       return grant;
     }
-    interval = poll.status === "slow_down" ? Math.max(poll.interval, interval + 5) : Math.max(1, poll.interval);
+    // RFC 8628: slow_down adds 5 seconds for every later poll. Never poll faster than already asked, whatever a later
+    // answer says.
+    interval = poll.status === "slow_down" ? Math.max(poll.interval, interval + 5) : Math.max(interval, poll.interval);
   }
 }
 
@@ -174,18 +174,17 @@ export async function whoami(io: Io, options: { json: boolean }): Promise<void> 
   }
   const { api } = await client(io);
   const me = await api.me();
-  if (options.json) return io.out(JSON.stringify({ signed_in: true, org: config.org ?? null, login_key_id: config.loginKeyId ?? null, ...me }));
+  if (options.json) return io.out(JSON.stringify({ signed_in: true, login_key_id: config.loginKeyId ?? null, ...me }));
   io.out(`Signed in from this terminal (${me.session.label ?? "CLI"}), session until ${date(me.session.expires_at)}.`);
-  io.out(config.apiKey ? `API key: ${config.loginKeyId ? "created by `zknight login`" : "pasted"}${config.org ? `, in ${config.org}` : ""}.` : "No API key on this machine.");
-  io.out("Organizations:");
-  for (const org of me.orgs) io.out(`  ${org.handle.padEnd(24)} ${org.role.padEnd(10)} ${org.name}${org.handle === config.org ? "  (default)" : ""}`);
+  io.out(`Organization: ${me.org.name} (${me.org.handle}), as ${me.org.role}. The session manages keys there only.`);
+  io.out(config.apiKey ? `API key: ${config.loginKeyId ? "created by `zknight login`" : "pasted"}.` : "No API key on this machine.");
 }
 
 // ── Keys ────────────────────────────────────────────────────────
 
-export async function listKeys(io: Io, options: { org?: string; json: boolean }): Promise<void> {
+export async function listKeys(io: Io, options: { json: boolean }): Promise<void> {
   const { api, config } = await client(io);
-  const org = await orgOf(api, config, options.org);
+  const org = await orgOf(api, config);
   const { keys } = await api.keys(org);
   if (options.json) return io.out(JSON.stringify(keys));
   if (!keys.length) return io.out(`No keys in ${org}.`);
@@ -196,16 +195,26 @@ export async function listKeys(io: Io, options: { org?: string; json: boolean })
   }
 }
 
-export async function rotateKey(io: Io, ref: string | undefined, options: { org?: string; overlap?: string; json: boolean }): Promise<void> {
+export async function rotateKey(io: Io, ref: string | undefined, options: { overlap?: string; json: boolean }): Promise<void> {
   if (!ref) throw new Error("Say which key: `zknight keys rotate <id or name>`.");
   const overlap = overlapSeconds(options.overlap);
   const { api, config } = await client(io);
-  const org = await orgOf(api, config, options.org);
+  const org = await orgOf(api, config);
   const key = findKey((await api.keys(org)).keys, ref);
   const rotated = await api.rotate(org, key.id, overlap);
   const own = key.id === config.loginKeyId;
-  if (own) await saveConfig({ ...(await loadConfig()), apiKey: rotated.apiKey });
   const until = overlap ? `keeps working for ${options.overlap ?? "24h"}` : "stopped working now";
+  if (own) {
+    try {
+      await saveConfig({ ...(await loadConfig()), apiKey: rotated.apiKey });
+    } catch (error) {
+      // The console has already made the new secret, and it is shown nowhere else: print it rather than lose it.
+      io.out(`Rotated ${key.name}, the key this CLI uses, but could not save the new secret. Here it is, shown once:`);
+      io.out(rotated.apiKey);
+      io.out(`Save it with \`zknight login --key\`. The old one ${until}.`);
+      throw new Error(`Could not save config.json: ${error instanceof Error ? error.message : "error"}`);
+    }
+  }
   if (options.json) {
     return io.out(JSON.stringify({ id: key.id, name: key.name, overlap_seconds: rotated.overlapSeconds, saved: own, api_key: own ? undefined : rotated.apiKey }));
   }
@@ -215,10 +224,10 @@ export async function rotateKey(io: Io, ref: string | undefined, options: { org?
   io.out(`Put it where the old one was. The old one ${until}.`);
 }
 
-export async function revokeKey(io: Io, ref: string | undefined, options: { org?: string; yes: boolean }): Promise<void> {
+export async function revokeKey(io: Io, ref: string | undefined, options: { yes: boolean }): Promise<void> {
   if (!ref) throw new Error("Say which key: `zknight keys revoke <id or name>`.");
   const { api, config } = await client(io);
-  const org = await orgOf(api, config, options.org);
+  const org = await orgOf(api, config);
   const key = findKey((await api.keys(org)).keys, ref);
   if (key.status === "revoked") return io.out(`${key.name} is already revoked.`);
   const own = key.id === config.loginKeyId;

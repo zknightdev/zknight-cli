@@ -49,13 +49,13 @@ The API key is used for one thing: buying tokens, through the relay. Requests pa
 `zknight login` uses the OAuth 2.0 device flow (RFC 8628), the way you sign in to a TV app. It prints a code such as `BCDF-GHJK` and opens the console's `/cli` page; you sign in there, check that the code matches, pick the organization, and approve. The CLI then receives two things, once:
 
 - an API key with the scopes `inference` and `models:read`, for buying tokens and `--pay key`;
-- a session of its own (`zks_...`), which manages keys with your role in the organization. API keys never manage keys.
+- a session of its own (`zks_...`), which manages keys with your role in the organization you approved, and in no other. API keys never manage keys.
 
 Both are saved in `config.json` in `~/.config/zknight` (or `$ZKNIGHT_HOME`), mode 600. The session lasts 90 days, or 30 without use, and shows in the console under Settings, Your sessions, where you can end it.
 
 ```bash
 zknight login --no-browser    # print the URL instead of opening it (over SSH it never opens one)
-zknight whoami                # the session and your organizations
+zknight whoami                # the session and the organization it manages keys in
 zknight keys list             # keys in the organization; the one this CLI uses is marked
 zknight keys rotate ci --overlap 1h    # new secret, shown once; the old one works for an hour
 zknight keys revoke ci        # asks first; --yes without a terminal
@@ -63,7 +63,7 @@ zknight logout                # revokes the key login created and ends the sessi
 zknight logout --keep-key     # ends the session, keeps the key on this machine
 ```
 
-Keys are named by ID, name, or the first 6 or more characters of the ID. Rotating the CLI's own key saves the new secret instead of printing it. Developers manage only keys they created; admins and owners manage every key, as in the console. Credit tokens stay in the wallet when you sign out: they belong to no account.
+Keys are named by ID, name, or the first 6 or more characters of the ID. Rotating the CLI's own key saves the new secret instead of printing it. Developers manage only keys they created; admins and owners manage every key, as in the console. To manage keys in another organization, `zknight logout` and sign in again, approving that one: a leaked session reaches one organization at most. Credit tokens stay in the wallet when you sign out: they belong to no account.
 
 To use a key you already have, `zknight login --key` asks for it without echo, and `echo "$KEY" | zknight login` reads it from stdin. The key's checksum is checked before it is saved. Set `ZKNIGHT_CONSOLE_URL` to sign in to another console.
 

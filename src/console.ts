@@ -1,10 +1,13 @@
 /**
  * The console's CLI endpoints (app.zknight.run/api/cli): device sign-in (RFC 8628) and key management through the
- * CLI's own session. The session token manages keys with the signed-in person's roles; API keys never manage keys.
+ * CLI's own session. The session token manages keys with the signed-in person's role, in the one organization the
+ * sign-in was approved for; API keys never manage keys.
  */
 
 export const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const USER_CODE = /^[A-Z]{4}-[A-Z]{4}$/;
+/** How long one call to the console may take, so a stuck connection cannot outlast the sign-in code. */
+const TIMEOUT_MS = 30_000;
 
 export class ConsoleError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -34,7 +37,8 @@ export type Poll = { status: "approved"; grant: Grant } | { status: "authorizati
 
 export type Me = {
   session: { expires_at: string | null; label: string | null };
-  orgs: { handle: string; name: string; kind: string; role: string }[];
+  /** The one organization this session acts in, and the person's role there. */
+  org: { handle: string; name: string; kind: string; role: string };
 };
 
 export type KeySecret = { id: string; key: string; status: string; created_at: string | null; expires_at: string | null; last_used_at: string | null };
@@ -87,7 +91,7 @@ const json = { "content-type": "application/json", accept: "application/json" };
 
 /** POST /api/cli/device: a new sign-in request. */
 export async function startDevice(base: string, fetcher: typeof fetch = fetch): Promise<DeviceStart> {
-  const response = await fetcher(`${base}/api/cli/device`, { method: "POST", headers: json, body: "{}" });
+  const response = await fetcher(`${base}/api/cli/device`, { method: "POST", headers: json, body: "{}", signal: AbortSignal.timeout(TIMEOUT_MS) });
   const body = await bodyOf(response);
   if (!response.ok) {
     throw new ConsoleError(response.status, String(body.error ?? "error"), String(body.error_description ?? `The console answered HTTP ${response.status}.`));
@@ -110,6 +114,7 @@ export async function pollDevice(base: string, deviceCode: string, fetcher: type
     method: "POST",
     headers: json,
     body: JSON.stringify({ grant_type: DEVICE_GRANT, device_code: deviceCode }),
+    signal: AbortSignal.timeout(TIMEOUT_MS),
   });
   const body = await bodyOf(response);
   if (response.ok) {
@@ -143,6 +148,7 @@ export class ConsoleClient {
       method,
       headers: { authorization: `Bearer ${this.token}`, ...(payload === undefined ? { accept: "application/json" } : json) },
       body: payload === undefined ? undefined : JSON.stringify(payload),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const body = await bodyOf(response);
     if (!response.ok) {

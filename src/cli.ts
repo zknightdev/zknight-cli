@@ -22,10 +22,10 @@ Usage
                                     and a session that manages keys
   zknight login --key               save an API key instead (read from stdin or typed, never echoed)
   zknight logout [--keep-key]       end the session and revoke the key login created
-  zknight whoami [--json]           the session and your organizations
-  zknight keys list [--org <handle>] [--json]
-  zknight keys rotate <id|name> [--overlap 0|1h|24h|7d] [--org <handle>]
-  zknight keys revoke <id|name> [--yes] [--org <handle>]
+  zknight whoami [--json]           the session and the organization it manages keys in
+  zknight keys list [--json]
+  zknight keys rotate <id|name> [--overlap 0|1h|24h|7d]
+  zknight keys revoke <id|name> [--yes]
   zknight relay [url]               show or set the relay
   zknight tokens buy --usd <n>      buy credit tokens with the API key's organization credits
   zknight tokens balance            collect pending change and show what the wallet holds
@@ -354,7 +354,6 @@ async function main(argv: string[]) {
       key: { type: "boolean" },
       "no-browser": { type: "boolean" },
       "keep-key": { type: "boolean" },
-      org: { type: "string" },
       overlap: { type: "string" },
       yes: { type: "boolean", short: "y" },
       "accept-keys": { type: "boolean" },
@@ -378,9 +377,9 @@ async function main(argv: string[]) {
     case "whoami":
       return whoami(io, { json: Boolean(values.json) });
     case "keys":
-      if (sub === "list" || sub === undefined) return listKeys(io, { org: values.org, json: Boolean(values.json) });
-      if (sub === "rotate") return rotateKey(io, target, { org: values.org, overlap: values.overlap, json: Boolean(values.json) });
-      if (sub === "revoke") return revokeKey(io, target, { org: values.org, yes: Boolean(values.yes) });
+      if (sub === "list" || sub === undefined) return listKeys(io, { json: Boolean(values.json) });
+      if (sub === "rotate") return rotateKey(io, target, { overlap: values.overlap, json: Boolean(values.json) });
+      if (sub === "revoke") return revokeKey(io, target, { yes: Boolean(values.yes) });
       throw new Error("Use `zknight keys list`, `zknight keys rotate <key>` or `zknight keys revoke <key>`.");
     case "relay": {
       const config = await loadConfig();

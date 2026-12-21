@@ -1,4 +1,4 @@
-import { APIError } from "./errors.js";
+import { APIConnectionError, APIError, APIUserAbortError, ZKnightError } from "./errors.js";
 
 /** One server-sent event. */
 export type ServerSentEvent = { event: string | null; data: string };
@@ -97,6 +97,11 @@ export class Stream<Event> implements AsyncIterable<Event> {
         yield parsed as Event;
       }
       finished = true;
+    } catch (error) {
+      // The connection broke mid-stream: report it as the SDK's own error, so one catch covers every failure.
+      if (error instanceof ZKnightError) throw error;
+      if (this.controller.signal.aborted) throw new APIUserAbortError();
+      throw new APIConnectionError("The stream was cut off before it finished.", { cause: error });
     } finally {
       if (!finished) this.controller.abort();
     }
