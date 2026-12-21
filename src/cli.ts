@@ -10,7 +10,7 @@ import {
 import { listKeys, loginWithDevice, loginWithKey, logout, revokeKey, rotateKey, whoami, type Io } from "./account.js";
 import { API_ORIGIN, apiKey, loadConfig, proxySecret, relayUrl, saveConfig } from "./config.js";
 import { startProxy } from "./proxy.js";
-import { Scrubber } from "./scrub.js";
+import { Scrubber, parseTerms } from "./scrub.js";
 import { files, home } from "./store.js";
 
 const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -31,10 +31,13 @@ Usage
   zknight tokens balance            collect pending change and show what the wallet holds
   zknight models                    list models and prices, through the relay
   zknight proxy [--port 8787] [--pay tokens|key] [--max-usd 5] [--no-scrub] [--no-redact]
+                [--redact-terms <file>]
                                     serve the OpenAI and Anthropic APIs on 127.0.0.1;
                                     takes your home folder, host name, secrets, email
-                                    addresses and IP addresses out of requests
-  zknight scrub [--no-redact]       read a request body (JSON) on stdin and print what the proxy sends
+                                    addresses, IP addresses, card numbers, IBANs and the
+                                    words in the terms file out of requests
+  zknight scrub [--no-redact] [--redact-terms <file>]
+                                    read a request body (JSON) on stdin and print what the proxy sends
   zknight env claude|opencode [--port 8787]
                                     print the settings that point a tool at the proxy
   zknight verify [--accept-keys] [--no-direct]
@@ -218,18 +221,37 @@ function scrubLines(scrub: Scrubber): string[] {
   const lines = scrub.replaced.length
     ? ["Replaced in requests and put back in answers:", ...scrub.replaced.map(({ from, to }) => `  ${from} -> ${to}`)]
     : ["Nothing on this machine to replace."];
+  const terms = scrub.terms.length ? `, and ${scrub.terms.length} listed term${scrub.terms.length === 1 ? "" : "s"}` : "";
   lines.push(scrub.redact
-    ? "Redacted per request and put back in answers: API keys and tokens, private keys, passwords, email addresses, public IP addresses (--no-redact turns this off)."
-    : "Redaction is off (--no-redact): secrets, email addresses and IP addresses go as written.");
+    ? `Redacted per request and put back in answers: API keys and tokens, private keys, passwords, email addresses, public IP addresses, card numbers, IBANs${terms} (--no-redact turns this off).`
+    : "Redaction is off (--no-redact): secrets, email addresses, IP addresses, card numbers and IBANs go as written.");
   lines.push("Removed: metadata.user_id, user, safety_identifier.");
   return lines;
 }
 
-async function scrubStdin(flags: { "no-redact"?: boolean }) {
+type ScrubFlags = { "no-redact"?: boolean; "redact-terms"?: string };
+
+/** The scrub the flags ask for: redaction on unless --no-redact, with the words in --redact-terms. */
+function scrubFor(flags: ScrubFlags): Scrubber {
+  const file = flags["redact-terms"];
+  if (file && flags["no-redact"]) throw new Error("--redact-terms needs redaction on: leave out --no-redact.");
+  let terms: string[] = [];
+  if (file) {
+    try {
+      terms = parseTerms(readFileSync(file, "utf8"));
+    } catch (error) {
+      throw new Error(`Could not read the terms file ${file}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!terms.length) throw new Error(`The terms file ${file} lists no words: put one word or phrase on each line.`);
+  }
+  return Scrubber.forMachine({}, { redact: !flags["no-redact"], terms });
+}
+
+async function scrubStdin(flags: ScrubFlags) {
   if (process.stdin.isTTY) throw new Error("Pipe a request body in, for example: zknight scrub < request.json");
+  const scrub = scrubFor(flags);
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
-  const scrub = Scrubber.forMachine({}, { redact: !flags["no-redact"] });
   const prepared = scrub.prepare(new Uint8Array(Buffer.concat(chunks)));
   const body = new TextDecoder().decode(prepared.body);
   try {
@@ -246,7 +268,9 @@ async function scrubStdin(flags: { "no-redact"?: boolean }) {
   }
 }
 
-async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string; "no-scrub"?: boolean; "no-redact"?: boolean }) {
+async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string; "no-scrub"?: boolean } & ScrubFlags) {
+  if (flags["no-scrub"] && flags["redact-terms"]) throw new Error("--redact-terms needs the scrub on: leave out --no-scrub.");
+  const scrub = flags["no-scrub"] ? undefined : scrubFor(flags);
   const port = Number(flags.port ?? 8787);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("--port takes a port number.");
   const pay = (flags.pay ?? "tokens") as "tokens" | "key";
@@ -260,7 +284,6 @@ async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; r
     const wallet = await payments.wallet();
     if (!wallet.tokens.length && !wallet.payments.length) note("The wallet is empty: buy tokens with `zknight tokens buy --usd 5` before sending requests.");
   }
-  const scrub = flags["no-scrub"] ? undefined : Scrubber.forMachine({}, { redact: !flags["no-redact"] });
   const running = await startProxy({
     port, secret, transport, payments, pricing, pay, apiKey: key, maxNanos, scrub,
     log: line => note(`${new Date().toISOString().slice(11, 19)} ${line}`),
@@ -360,6 +383,7 @@ async function main(argv: string[]) {
       "no-direct": { type: "boolean" },
       "no-scrub": { type: "boolean" },
       "no-redact": { type: "boolean" },
+      "redact-terms": { type: "string" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },

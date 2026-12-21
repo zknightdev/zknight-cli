@@ -1,7 +1,7 @@
 {
   "name": "zknight-sdk",
-  "version": "0.1.0",
-  "description": "Typed TypeScript client for the ZKnight API, with an optional path that seals requests through an Oblivious HTTP relay and pays with blind-signature credit tokens.",
+  "version": "0.2.0",
+  "description": "Typed TypeScript client for the ZKnight API, with opt-in redaction on your machine before a request is sent, and an optional path that seals requests through an Oblivious HTTP relay and pays with blind-signature credit tokens.",
   "license": "MIT",
   "type": "module",
   "exports": {
@@ -14,6 +14,11 @@
       "zknight-source": "./src/relay/index.ts",
       "types": "./dist/relay/index.d.ts",
       "default": "./dist/relay/index.js"
+    },
+    "./redact": {
+      "zknight-source": "./src/redact/index.ts",
+      "types": "./dist/redact/index.d.ts",
+      "default": "./dist/redact/index.js"
     },
     "./protocol/*": {
       "zknight-source": "./src/protocol/*.ts",
@@ -45,7 +50,9 @@
     "oblivious-http",
     "ohttp",
     "privacy-pass",
-    "blind-signatures"
+    "blind-signatures",
+    "redaction",
+    "pii"
   ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",

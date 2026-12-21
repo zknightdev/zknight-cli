@@ -3,8 +3,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { NoTokensError, Sender, readText, type InnerResponse, type Payments, type Pricing, type Transport } from "zknight-sdk/relay";
 import type { Fields } from "zknight-sdk/protocol/bhttp";
-import { describeCounts } from "./redact.js";
-import type { Answers, Scrubber } from "./scrub.js";
+import { describeCounts, type Answers } from "zknight-sdk/redact";
+import type { Scrubber } from "./scrub.js";
 
 /**
  * A local server that speaks the OpenAI and Anthropic HTTP APIs, so tools like Claude Code and OpenCode work

@@ -1,6 +1,6 @@
 # zknight-sdk
 
-A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `zknight-sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key.
+A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `zknight-sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key. Redaction, off by default, replaces secrets, personal details, card numbers, IBANs and words you list with placeholders on your machine before a request is sent.
 
 Node.js 20.11 or later. The main entry point has no Node.js imports and needs only `fetch` and Web Crypto; the relay entry point needs Node.js.
 
@@ -46,7 +46,52 @@ for await (const event of stream) {
 | `client.messages.countTokens(params)` | `POST /v1/messages/count_tokens` |
 | `client.embeddings.create(params)` | `POST /v1/embeddings` |
 
-Every method takes a second argument with `signal`, `timeout`, `maxRetries`, `idempotencyKey` and `headers`.
+Every method takes a second argument with `signal`, `timeout`, `maxRetries`, `idempotencyKey`, `headers` and `redact`.
+
+## Redact before sending
+
+Redaction is off by default. Turned on, the client replaces values it finds in a request with numbered placeholders on your machine, before the request is sent, and writes the values back where the answer uses a placeholder: in text, in tool calls and in streams.
+
+```ts
+const client = new ZKnight({ redact: { terms: ["Acme Corp"] } });
+
+const reply = await client.chat.completions.create({
+  model: "anthropic/claude-fable-5.2",
+  messages: [{ role: "user", content: "Write a payment note for Acme Corp to GB82 WEST 1234 5698 7654 32." }],
+});
+// Sent: "Write a payment note for [REDACTED_TERM_1] to [REDACTED_IBAN_1]."
+// The reply comes back with "Acme Corp" and the IBAN where the model wrote the placeholders.
+```
+
+| Found | Placeholder |
+| --- | --- |
+| API keys and tokens with a known prefix, JWTs, private key blocks, values of assignments named like a key, secret, token or password, and passwords in URLs and `Authorization` headers | `[REDACTED_SECRET_1]` |
+| Email addresses | `[REDACTED_EMAIL_1]` |
+| Public IPv4 addresses | `[REDACTED_IP_1]` |
+| Payment card numbers, 13 to 19 digits, plain or in printed groups, that pass the Luhn check and start with a Visa, Mastercard, American Express, Discover, Diners Club, JCB, UnionPay or Mir prefix at a length that network issues | `[REDACTED_CARD_1]` |
+| IBANs, whole or in groups of four, with a registered country code, that country's length and check digits that pass mod 97 (ISO 13616) | `[REDACTED_IBAN_1]` |
+| Words and phrases you list in `terms`, matched as whole words in any case | `[REDACTED_TERM_1]` |
+
+| Option | |
+| --- | --- |
+| `redact: true` | Every kind above except terms. |
+| `redact: { kinds, terms, onRedact }` | `kinds` picks from `"secret"`, `"email"`, `"ip"`, `"card"` and `"iban"` (all by default). `terms` lists words to hide; each needs at least 2 characters. `onRedact(redacted, { path })` is called after a request is redacted, with each placeholder and its kind, never the value. |
+
+Set `redact` on the client for every request, or in a method's second argument for one: `{ redact: false }` sends one request as written, `{ redact: true }` or options turn it on for one. A value found once is replaced everywhere in the request, numbers follow the order in which values first appear so prompt caching keeps working, and a request that holds placeholders gets a short note at the end of its system prompt saying they stand for real values the client puts back. The values stay in memory for that one request; retries send the same redacted body. Embeddings are redacted too, so the vector you get back is of the text with placeholders. Error bodies are not changed.
+
+Finding is by pattern and by your list. The client finds no names by itself, only the words you list. It leaves a secret in a form it does not know, street addresses, phone numbers, ID numbers, bank account numbers in other formats and IPv6 addresses as written. Example values, private addresses, example domains and the test card numbers payment processors publish (`4242 4242 4242 4242`) are left as they are, and so are numbers that fail their check digits.
+
+To use the same redaction with another client, `zknight-sdk/redact` exports `Redactor`:
+
+```ts
+import { Redactor } from "zknight-sdk/redact";
+
+const redactor = new Redactor({ terms: ["Acme Corp"] });
+const { body, answers, redacted } = redactor.prepare(params, "/v1/messages");
+// send body; then answers.restore(json) for a JSON answer, or answers.stream(response.body) for a stream
+```
+
+The `zknight` CLI's proxy uses this redaction for every request, with `--redact-terms <file>` for the list.
 
 ## Keys
 

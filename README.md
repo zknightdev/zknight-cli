@@ -84,9 +84,9 @@ Answers are changed back as they stream in, so tools that work with absolute pat
 zknight scrub < request.json
 ```
 
-### Secrets, email addresses and IP addresses
+### Secrets, personal details, account numbers and your own words
 
-The proxy also looks through each request for secrets and personal details and sends a numbered placeholder in place of each value it finds:
+The proxy also looks through each request for secrets, personal details and account numbers, and sends a numbered placeholder in place of each value it finds. This is the redaction in [`zknight-sdk`](sdk), which the proxy uses:
 
 | Found | Sent as |
 | --- | --- |
@@ -94,12 +94,22 @@ The proxy also looks through each request for secrets and personal details and s
 | The value of an assignment whose name says it is a key, secret, token or password (`API_KEY=...`, `"password": "..."`), and passwords in URLs and `Authorization` headers | `[REDACTED_SECRET_2]` |
 | Email addresses | `[REDACTED_EMAIL_1]` |
 | Public IPv4 addresses | `[REDACTED_IP_1]` |
+| Payment card numbers: 13 to 19 digits, plain or in printed groups, that pass the Luhn check and start with a Visa, Mastercard, American Express, Discover, Diners Club, JCB, UnionPay or Mir prefix at a length that network issues | `[REDACTED_CARD_1]` |
+| IBANs, whole or in groups of four, with a registered country code, that country's length, and check digits that pass mod 97 (ISO 13616) | `[REDACTED_IBAN_1]` |
+| Words and phrases you list with `--redact-terms <file>`, such as client or project names: whole words, in any case | `[REDACTED_TERM_1]` |
 
 The values stay on your machine, held for that one request. Where a placeholder comes back in the answer, in text or in a tool call, the proxy writes the value in its place, so an agent that edits your `.env` still writes the real key. A value found once is replaced everywhere else it appears in the request. Numbers follow the order in which values first appear, so a conversation keeps the same placeholders from one request to the next and prompt caching keeps working. A request that holds placeholders also gets a short note at the end of its system prompt saying that they stand for real values the client puts back; without it, some models refuse to write a placeholder back. `zknight scrub` lists what it redacted, and `--no-redact` turns redaction off and keeps the rest of the scrub.
 
-Finding is by pattern. A secret in a form it does not know, such as a password in a sentence or a key with no telling prefix or name, goes through as written. Example values (`your-key-here`, `sk-...xxxx`), private addresses (`192.168.x.x`, `10.x.x.x`) and example domains (`example.com`) are left as they are.
+The terms file has one word or phrase per line; blank lines and lines starting with `#` are skipped. A term needs at least 2 characters. Each spelling found (`Acme`, `ACME`) gets its own placeholder, so the answer comes back with the spelling you wrote. The proxy prints how many terms it loaded, not the terms.
 
-Nothing else is changed. Your username outside paths (in `ls -l` output), names, project names, file contents other than what the redaction finds, and how you write still reach the gateway and the model provider. Rewriting a prompt does not reliably hide who wrote it, so the proxy does not try. A file that already contains `/Users/user/...` comes back with your home folder in its place.
+```bash
+printf 'Acme Corp\nProject Falcon\n' > ~/.config/zknight/terms.txt
+zknight proxy --redact-terms ~/.config/zknight/terms.txt
+```
+
+Finding is by pattern. A secret in a form it does not know, such as a password in a sentence or a key with no telling prefix or name, goes through as written. Example values (`your-key-here`, `sk-...xxxx`), private addresses (`192.168.x.x`, `10.x.x.x`), example domains (`example.com`) and the test card numbers payment processors publish (`4242 4242 4242 4242`) are left as they are. Card numbers that fail Luhn, timestamps, phone numbers and other long numbers are left too, and so are IBAN-shaped strings that fail the check.
+
+Nothing else is changed. The proxy finds no names by itself, only the words you list. Street addresses, phone numbers, ID numbers, bank account numbers in other formats, IPv6 addresses, your username outside paths (in `ls -l` output), file contents other than what the redaction finds, and how you write still reach the gateway and the model provider. Rewriting a prompt does not reliably hide who wrote it, so the proxy does not try. A file that already contains `/Users/user/...` comes back with your home folder in its place.
 
 ## How a request is paid
 
@@ -126,7 +136,7 @@ You can also read the code that runs on each side: the relay is [`relay/src/inde
 | --- | --- | --- |
 | Relay | Your network address, when you send, and the size of each sealed message | The request, the response, your account |
 | Gateway | The request and the response, the tokens and their value, the relay's address | Your network address. With tokens: which organization bought them |
-| Model provider | The request, from ZKnight's servers under ZKnight's account | Your address, account, key or tokens. With the scrub on: your home folder, host name, client ids, and the secrets, email addresses and IP addresses the redaction finds |
+| Model provider | The request, from ZKnight's servers under ZKnight's account | Your address, account, key or tokens. With the scrub on: your home folder, host name, client ids, and the secrets, email addresses, IP addresses, card numbers, IBANs and listed words the redaction finds |
 
 ## Limits
 

@@ -6,7 +6,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { UNIT_NANOS, decodeToken, fromBase64Url, valueNanos } from "zknight-sdk/protocol/tokens";
 import { Payments, Pricing, Transport, pickTokens, unitsFromUsd, walletValue } from "zknight-sdk/relay";
 import { startProxy, type RunningProxy } from "../src/proxy.js";
-import { REDACTION_NOTE } from "../src/redact.js";
+import { REDACTION_NOTE } from "zknight-sdk/redact";
 import { Scrubber } from "../src/scrub.js";
 import { API_KEY, RELAY, fakeGateway } from "./support/fake-gateway.js";
 

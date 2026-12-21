@@ -1,5 +1,6 @@
 import { APIConnectionError, APIError, APITimeoutError, APIUserAbortError, InvalidKeyFormatError, ZKnightError } from "./errors.js";
 import { parseKey } from "./key.js";
+import { Redactor, type PreparedRequest, type RedactOptions } from "./redact/index.js";
 import { Stream } from "./streaming.js";
 import type {
   ChatCompletion, ChatCompletionChunk, ChatCompletionCreateParams, ChatCompletionCreateParamsNonStreaming, ChatCompletionCreateParamsStreaming,
@@ -32,6 +33,12 @@ export type ClientOptions = {
   timeout?: number;
   /** Headers sent with every request. */
   defaultHeaders?: Record<string, string>;
+  /**
+   * Replace secrets, email addresses, public IP addresses, card numbers, IBANs and words you list with numbered
+   * placeholders before each request leaves this machine, and put the values back in the answer. Off by default.
+   * `true` finds every kind by pattern; pass options to choose kinds or list words. See `zknight-sdk/redact`.
+   */
+  redact?: boolean | RedactOptions;
 };
 
 export type RequestOptions = {
@@ -41,7 +48,11 @@ export type RequestOptions = {
   /** Sent as Idempotency-Key, the same on every retry. A fresh one is made for each POST when left out. */
   idempotencyKey?: string;
   headers?: Record<string, string>;
+  /** Redaction for this request: `false` turns it off, `true` uses the client's setting or the defaults, options replace it. */
+  redact?: boolean | RedactOptions;
 };
+
+const redaction = (options: RedactOptions) => ({ redactor: new Redactor(options), options });
 
 const env = (name: string): string | undefined => (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -123,12 +134,15 @@ export class ZKnight {
   private readonly apiKey: string | null;
   private readonly fetcher: FetchLike;
   private readonly defaultHeaders: Record<string, string>;
+  private readonly redaction: { redactor: Redactor; options: RedactOptions } | null;
+  private defaultRedaction: { redactor: Redactor; options: RedactOptions } | null = null;
 
   constructor(options: ClientOptions = {}) {
     this.baseURL = validBaseUrl(options.baseURL ?? env("ZKNIGHT_BASE_URL") ?? DEFAULT_BASE_URL);
     this.maxRetries = options.maxRetries ?? 2;
     this.timeout = options.timeout ?? 600_000;
     this.defaultHeaders = options.defaultHeaders ?? {};
+    this.redaction = options.redact ? redaction(options.redact === true ? {} : options.redact) : null;
     if (options.relay) {
       this.apiKey = null;
       this.fetcher = options.relay.fetch;
@@ -193,15 +207,32 @@ export class ZKnight {
     return { ...options, headers: { "anthropic-version": ANTHROPIC_VERSION, ...options.headers } };
   }
 
+  /** The request as it should be sent, when redaction is on for it: placeholders in the body, and what puts values back. */
+  private redacted(method: "GET" | "POST", path: string, body: unknown, options: RequestOptions): PreparedRequest | null {
+    if (method !== "POST" || !body || typeof body !== "object" || Array.isArray(body)) return null;
+    const setting = options.redact;
+    let chosen = this.redaction;
+    if (setting === false) chosen = null;
+    else if (setting === true) chosen = this.redaction ?? (this.defaultRedaction ??= redaction({}));
+    else if (setting) chosen = redaction(setting);
+    if (!chosen) return null;
+    const prepared = chosen.redactor.prepare(body as Record<string, unknown>, path);
+    if (prepared.redacted.length) chosen.options.onRedact?.(prepared.redacted, { path });
+    return prepared;
+  }
+
   private async json<T>(method: "GET" | "POST", path: string, body: unknown, options: RequestOptions = {}): Promise<T> {
-    const { response, timedOut, done } = await this.send(method, path, body, options);
+    const prepared = this.redacted(method, path, body, options);
+    const { response, timedOut, done } = await this.send(method, path, prepared ? prepared.body : body, options);
     try {
       const text = await response.text();
+      let parsed: T;
       try {
-        return JSON.parse(text) as T;
+        parsed = JSON.parse(text) as T;
       } catch {
         throw new APIError(response.status, undefined, `The API answered HTTP ${response.status} with a body that is not JSON.`, response.headers);
       }
+      return prepared ? prepared.answers.restore(parsed) : parsed;
     } catch (error) {
       if (error instanceof ZKnightError) throw error;
       if (options.signal?.aborted) throw new APIUserAbortError();
@@ -213,11 +244,15 @@ export class ZKnight {
   }
 
   private async stream<Event>(path: string, body: unknown, options: RequestOptions = {}): Promise<Stream<Event>> {
-    const { response, controller, done } = await this.send("POST", path, body, options);
+    const prepared = this.redacted("POST", path, body, options);
+    const { response, controller, done } = await this.send("POST", path, prepared ? prepared.body : body, options);
     // The timeout covers the wait for the first byte; a stream may then run as long as the model writes.
     done();
     options.signal?.addEventListener("abort", () => controller.abort(), { once: true });
-    return new Stream<Event>(response, controller);
+    if (!prepared || prepared.answers.empty || !response.body) return new Stream<Event>(response, controller);
+    // Placeholders go back to values as the events arrive, also when one is cut across two events.
+    const restored = new Response(prepared.answers.stream(response.body), { status: response.status, statusText: response.statusText, headers: response.headers });
+    return new Stream<Event>(restored, controller);
   }
 
   /** Sends one request, retrying what a retry can fix. Resolves with a successful response; throws an APIError otherwise. */

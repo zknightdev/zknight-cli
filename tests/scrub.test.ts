@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { Scrubber, StreamMap } from "../src/scrub.js";
+import { StreamMap } from "zknight-sdk/redact";
+import { Scrubber } from "../src/scrub.js";
 
 const mac = Scrubber.forMachine({ home: "/Users/alice", host: "Alices-MacBook-Pro.local", platform: "darwin" });
 const enc = (value: unknown) => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));

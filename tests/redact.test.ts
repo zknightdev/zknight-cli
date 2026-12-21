@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { REDACTION_NOTE, findSensitive } from "../src/redact.js";
-import { Scrubber } from "../src/scrub.js";
+import { REDACTION_NOTE, describeCounts, findSensitive } from "zknight-sdk/redact";
+import { Scrubber, parseTerms } from "../src/scrub.js";
 
 // Made-up values, assembled here so no file holds anything shaped like a live credential.
 const GITHUB = ["gh", "p_", "A1b2C3d4E5f6".repeat(3)].join("");
@@ -185,5 +185,31 @@ describe("putting values back", () => {
     for (let at = 0; at < full.length; at += 3) parts.push(full.slice(at, at + 3));
     const out = await new Response(prepared.answers.stream(pieces(block("text_delta", "text", parts), 5))).text();
     expect(deltas(out, "text_delta", "text")).toBe("Connect to 81.200.14.7 and write to jane@gmail.com.");
+  });
+});
+
+describe("account numbers and listed terms in the proxy", () => {
+  // Made up; the check digit was computed with a separate Luhn implementation.
+  const CARD = "5382 1993 5181 9096";
+  const IBAN = "NL91 ABNA 0417 1643 00";
+
+  it("reads a terms file: one word or phrase per line, comments and blank lines skipped", () => {
+    expect(parseTerms("# clients\nAcme Corp\n\n  Falcon  \r\n#Not this\n")).toEqual(["Acme Corp", "Falcon"]);
+  });
+
+  it("redacts card numbers, IBANs and listed terms with the machine's details, and puts them back", async () => {
+    const scrub = Scrubber.forMachine({ home: "/Users/alice", host: "alices-mbp", platform: "darwin" }, { terms: ["Acme Corp"] });
+    expect(scrub.terms).toEqual(["Acme Corp"]);
+    const prepared = scrub.prepare(enc({ messages: [{ role: "user", content: `Pay ${IBAN} with ${CARD} for Acme Corp, see /Users/alice/inv.pdf` }] }), "/v1/messages");
+    const sent = JSON.parse(dec(prepared.body));
+    expect(sent.messages[0].content).toBe("Pay [REDACTED_IBAN_1] with [REDACTED_CARD_1] for [REDACTED_TERM_1], see /Users/user/inv.pdf");
+    expect(describeCounts(prepared.redacted)).toBe("1 card number, 1 IBAN, 1 listed term");
+    const out = await new Response(prepared.answers.stream(pieces(block("text_delta", "text", ["Paid [REDACTED_IB", "AN_1] for [REDACTED_TERM_1] (/Users/user)"]), 4))).text();
+    expect(deltas(out, "text_delta", "text")).toBe(`Paid ${IBAN} for Acme Corp (/Users/alice)`);
+  });
+
+  it("turns all of it off with redaction off", () => {
+    const plain = Scrubber.forMachine({ home: "/Users/alice", host: "alices-mbp", platform: "darwin" }, { redact: false });
+    expect(dec(plain.prepare(enc({ messages: [{ role: "user", content: CARD }] })).body)).toContain(CARD);
   });
 });

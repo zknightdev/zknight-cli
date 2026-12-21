@@ -9,6 +9,7 @@ export default defineConfig({
     alias: [
       { find: /^zknight-sdk$/, replacement: `${sdk}index.ts` },
       { find: /^zknight-sdk\/relay$/, replacement: `${sdk}relay/index.ts` },
+      { find: /^zknight-sdk\/redact$/, replacement: `${sdk}redact/index.ts` },
       { find: /^zknight-sdk\/protocol\/(.+)$/, replacement: `${sdk}protocol/$1.ts` },
     ],
   },
