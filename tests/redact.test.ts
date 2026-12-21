@@ -7,6 +7,7 @@ const GITHUB = ["gh", "p_", "A1b2C3d4E5f6".repeat(3)].join("");
 const OPENAI = ["sk", "-proj-", "Q7w8E9r0T1y2".repeat(3)].join("");
 const AWS = ["AK", "IA", "Z7Y6X5W4V3U2T1S0"].join("");
 const ZKN = ["zk", "n_", "M3n4B5v6C7x8".repeat(4)].join("");
+const ZKS = ["zk", "s_", "Qw-Er_Ty".repeat(5), "uIo"].join("");
 const JWT = ["ey", "JhbGciOiJIUzI1NiJ9", ".ey", "JzdWIiOiIxMjM0In0", ".c2lnbmF0dXJlMTIz"].join("");
 const ENV_VALUE = "p4ssw0rd-L0ng-Value";
 const PEM = ["-----BEGIN ", "PRIVATE KEY-----\n", "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7".repeat(2), "\n-----END ", "PRIVATE KEY-----"].join("");
@@ -33,8 +34,8 @@ const block = (type: string, field: string, parts: string[]) =>
 
 describe("finding secrets", () => {
   it("finds keys with a provider prefix, JWTs and private key blocks", () => {
-    const text = `token ${GITHUB}, key ${OPENAI}, aws ${AWS}, zk ${ZKN}, jwt ${JWT}\n${PEM}`;
-    expect(found(text).map(f => f.label)).toEqual(["GitHub token", "API key", "AWS access key", "ZKnight API key", "JWT", "private key"]);
+    const text = `token ${GITHUB}, key ${OPENAI}, aws ${AWS}, zk ${ZKN}, cli ${ZKS}, jwt ${JWT}\n${PEM}`;
+    expect(found(text).map(f => f.label)).toEqual(["GitHub token", "API key", "AWS access key", "ZKnight API key", "ZKnight CLI session", "JWT", "private key"]);
     expect(found(text)[0]!.text).toBe(GITHUB);
     expect(found(text).at(-1)!.text).toBe(PEM);
   });

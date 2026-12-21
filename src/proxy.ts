@@ -1,13 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import type { Fields } from "./protocol/bhttp.js";
-import { UNIT_NANOS } from "./protocol/tokens.js";
-import { NoTokensError, type Payment, type Payments, type Settlement } from "./payments.js";
-import { neededFrom, type Pricing } from "./pricing.js";
+import { NoTokensError, Sender, readText, type InnerResponse, type Payments, type Pricing, type Transport } from "@zknight/sdk/relay";
+import type { Fields } from "@zknight/sdk/protocol/bhttp";
 import { describeCounts } from "./redact.js";
 import type { Answers, Scrubber } from "./scrub.js";
-import { readText, type InnerResponse, type Transport } from "./transport.js";
 
 /**
  * A local server that speaks the OpenAI and Anthropic HTTP APIs, so tools like Claude Code and OpenCode work
@@ -38,6 +35,7 @@ export type RunningProxy = { url: string; port: number; close(): Promise<void>; 
 
 const MAX_BODY = 4_500_000;
 const PAID = new Set(["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/embeddings"]);
+/** Request headers passed on. The sender adds the payment, or the key in key mode. */
 const FORWARDED = ["content-type", "accept", "anthropic-version", "anthropic-beta", "idempotency-key"];
 const RETURNED = ["content-type", "cache-control", "retry-after", "x-request-id", "x-zknight-output-cap"];
 
@@ -50,8 +48,6 @@ function kindOf(method: string, pathname: string): Kind | null {
   if (method === "GET" && (pathname === "/v1/models" || /^\/v1\/models\/.+/.test(pathname))) return "free";
   return null;
 }
-
-const usd = (nanos: bigint) => `$${(Number(nanos) / 1e9).toFixed(4)}`;
 
 function fail(res: ServerResponse, dialect: Dialect, status: number, message: string) {
   if (res.headersSent) {
@@ -130,30 +126,19 @@ async function relayAnswer(res: ServerResponse, inner: InnerResponse, scrub?: An
   }
 }
 
-type GatewayError = { code?: string; param?: string; message?: string };
-
-function errorOf(text: string): GatewayError {
-  try {
-    const parsed = JSON.parse(text) as { error?: GatewayError };
-    return parsed.error ?? {};
-  } catch {
-    return {};
-  }
-}
-
 export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
   const log = options.log ?? (() => {});
-  const background = new Set<Promise<unknown>>();
   let port = options.port;
-
-  const settleLater = (payment: Payment, answered: boolean, label: string) => {
-    const work = options.payments.settle(payment, answered).then(
-      (result: Settlement) => log(`${label}: ${result.status}, spent ${usd(result.spentNanos)}, change ${usd(result.changeNanos)}`),
-      (error: unknown) => log(`${label}: change not collected yet (${error instanceof Error ? error.message : "error"}); \`zknight tokens balance\` retries`),
-    );
-    background.add(work);
-    void work.finally(() => background.delete(work));
-  };
+  // Payment, retries on refused tokens and change collection live in the SDK, shared with its relay() client.
+  const sender = new Sender({
+    transport: options.transport,
+    payments: options.payments,
+    pricing: options.pricing,
+    pay: options.pay,
+    apiKey: options.apiKey,
+    maxNanos: options.maxNanos,
+    log,
+  });
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -177,66 +162,22 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
       const value = req.headers[name];
       if (typeof value === "string") headers.push([name, value]);
     }
-    if (options.pay === "key") {
-      if (!options.apiKey) return fail(res, dialect, 401, "Key mode needs an API key: run `zknight login`.");
-      headers.push(["authorization", `Bearer ${options.apiKey}`]);
-    }
+    if (options.pay === "key" && !options.apiKey) return fail(res, dialect, 401, "Key mode needs an API key: run `zknight login`.");
 
     const controller = new AbortController();
     res.on("close", () => {
       if (!res.writableFinished) controller.abort();
     });
     const label = `${method} ${url.pathname}`;
-    const tokens = kind === "paid" && options.pay === "tokens";
-    let target = tokens ? await options.pricing.estimate(url.pathname, body, options.maxNanos).catch(() => options.maxNanos) : 0n;
-
-    for (let attempt = 0; ; attempt++) {
-      let payment: Payment | null = null;
-      let answered = false;
-      try {
-        if (tokens) payment = await options.payments.reserve(target);
-        const inner = await options.transport.send({
-          method,
-          path: url.pathname + url.search,
-          headers: payment ? [...headers, ...options.payments.headers(payment)] : headers,
-          body: method === "GET" ? undefined : body,
-        }, controller.signal);
-        answered = true;
-
-        if (payment && (inner.status === 401 || inner.status === 402) && attempt < 3) {
-          const text = await readText(inner);
-          const error = errorOf(text);
-          const index = /^zknight-tokens\[(\d+)\]$/.exec(error.param ?? "")?.[1];
-          if ((error.code === "token_already_spent" || error.code === "invalid_token") && index !== undefined) {
-            // That token is worthless; nothing else was spent. Try again without it.
-            await options.payments.forget(payment, Number(index));
-            payment = null;
-            log(`${label}: dropped a token the gateway refused (${error.code}); retrying`);
-            continue;
-          }
-          const needed = error.code === "insufficient_token_value" ? neededFrom(error.message ?? "") : null;
-          if (needed) {
-            await options.payments.release(payment);
-            payment = null;
-            target = needed.full <= options.maxNanos ? needed.full : needed.minimum;
-            log(`${label}: the gateway asked for ${usd(target)}; retrying`);
-            continue;
-          }
-          res.writeHead(inner.status, { "content-type": inner.header("content-type") ?? "application/json" });
-          res.end(text);
-          return;
-        }
-        log(`${label} -> ${inner.status}${redacted}`);
-        await relayAnswer(res, inner, answers);
-        return;
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        if (error instanceof NoTokensError) return fail(res, dialect, 402, error.message);
-        log(`${label}: ${error instanceof Error ? error.message : "failed"}`);
-        return fail(res, dialect, 502, error instanceof Error ? error.message : "The proxy could not reach the gateway.");
-      } finally {
-        if (payment) settleLater(payment, answered, label);
-      }
+    try {
+      const inner = await sender.send({ method, path: url.pathname + url.search, headers, body: method === "GET" ? undefined : body }, controller.signal);
+      log(`${label} -> ${inner.status}${redacted}`);
+      await relayAnswer(res, inner, answers);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof NoTokensError) return fail(res, dialect, 402, error.message);
+      log(`${label}: ${error instanceof Error ? error.message : "failed"}`);
+      return fail(res, dialect, 502, error instanceof Error ? error.message : "The proxy could not reach the gateway.");
     }
   }
 
@@ -250,19 +191,12 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
   port = (server.address() as AddressInfo).port;
 
   // Change a previous run did not collect.
-  const leftover = options.payments.settleAll().then(
-    results => results.length && log(`collected change from ${results.length} earlier request(s)`),
-    () => {},
-  );
-  background.add(leftover);
-  void leftover.finally(() => background.delete(leftover));
+  sender.settleLeftovers();
 
   return {
     url: `http://127.0.0.1:${port}`,
     port,
-    idle: async () => {
-      while (background.size) await Promise.allSettled([...background]);
-    },
+    idle: () => sender.idle(),
     close: () =>
       new Promise<void>(resolve => {
         server.close(() => resolve());
@@ -270,11 +204,3 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
       }),
   };
 }
-
-export const unitsFromUsd = (usdText: string): bigint => {
-  if (!/^\d+(\.\d{1,4})?$/.test(usdText)) throw new Error("Give an amount in USD with at most 4 decimals, like 5 or 2.50.");
-  const [whole, fraction = ""] = usdText.split(".");
-  return BigInt(whole!) * 10_000n + BigInt(fraction.padEnd(4, "0"));
-};
-
-export const nanosFromUsd = (usdText: string): bigint => unitsFromUsd(usdText) * UNIT_NANOS;

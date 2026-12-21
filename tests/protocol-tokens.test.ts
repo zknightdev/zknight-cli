@@ -1,12 +1,12 @@
 import { generateKeyPairSync, type KeyObject } from "node:crypto";
 import { TOKEN_TYPES, Token as LibToken, TokenChallenge, publicVerif } from "@cloudflare/privacypass-ts";
 import { beforeAll, describe, expect, it } from "vitest";
-import { BlindRsaError, blindSign, rsaPublicKey, verifySignature, type RsaPublicKey } from "../src/protocol/blind-rsa.js";
+import { BlindRsaError, blindSign, rsaPublicKey, verifySignature, type RsaPublicKey } from "../sdk/src/protocol/blind-rsa.js";
 import {
   CHALLENGE_DIGEST, DENOMINATIONS, TOKEN_BYTES, TOKEN_REQUEST_BYTES, assignChange, changePlan, decodeList, decodeToken, decodeTokenRequest,
   denominationsFor, directoryOf, encodeChallenge, encodeList, encodeTokenRequest, finishToken, parseDirectory, prepareToken, tokenInput,
   truncatedKeyId, type IssuerKey,
-} from "../src/protocol/tokens.js";
+} from "../sdk/src/protocol/tokens.js";
 
 const { BlindRSAMode, Client, Origin, TokenRequest: LibTokenRequest, TokenResponse, getPublicKeyBytes } = publicVerif;
 

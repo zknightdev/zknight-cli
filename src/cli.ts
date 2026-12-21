@@ -1,22 +1,31 @@
 #!/usr/bin/env node
+import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import { parseDirectory, valueNanos } from "@zknight/sdk/protocol/tokens";
+import {
+  Payments, Pricing, Transport, nanosFromUsd, pendingValue, readJsonBody, readPins, sha256Hex, unitsFromUsd, walletValue, writePins,
+} from "@zknight/sdk/relay";
+import { listKeys, loginWithDevice, loginWithKey, logout, revokeKey, rotateKey, whoami, type Io } from "./account.js";
 import { API_ORIGIN, apiKey, loadConfig, proxySecret, relayUrl, saveConfig } from "./config.js";
-import { parseDirectory, valueNanos } from "./protocol/tokens.js";
-import { Payments, pendingValue, walletValue } from "./payments.js";
-import { Pricing } from "./pricing.js";
-import { nanosFromUsd, startProxy, unitsFromUsd } from "./proxy.js";
+import { startProxy } from "./proxy.js";
 import { Scrubber } from "./scrub.js";
-import { home } from "./store.js";
-import { Transport, readJsonBody, readPins, sha256Hex, writePins } from "./transport.js";
+import { files, home } from "./store.js";
 
 const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 
 const HELP = `zknight ${VERSION}: unlinkable credit tokens and an Oblivious HTTP proxy for the ZKnight API
 
 Usage
-  zknight login                     save an API key (read from stdin or typed, never echoed)
-  zknight logout                    forget the saved API key
+  zknight login [--no-browser]      sign in: approve a code in the console, get an API key
+                                    and a session that manages keys
+  zknight login --key               save an API key instead (read from stdin or typed, never echoed)
+  zknight logout [--keep-key]       end the session and revoke the key login created
+  zknight whoami [--json]           the session and your organizations
+  zknight keys list [--org <handle>] [--json]
+  zknight keys rotate <id|name> [--overlap 0|1h|24h|7d] [--org <handle>]
+  zknight keys revoke <id|name> [--yes] [--org <handle>]
   zknight relay [url]               show or set the relay
   zknight tokens buy --usd <n>      buy credit tokens with the API key's organization credits
   zknight tokens balance            collect pending change and show what the wallet holds
@@ -33,6 +42,7 @@ Usage
 
 Options
   --relay <url>                     use another relay (or set ZKNIGHT_RELAY_URL)
+  ZKNIGHT_CONSOLE_URL               use another console for login and keys
 
 Files live in ${home()} (mode 600). Docs: https://docs.zknight.run
 `;
@@ -79,20 +89,50 @@ async function readSecret(prompt: string): Promise<string> {
   });
 }
 
+async function confirm(question: string): Promise<boolean> {
+  const prompt = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return /^y(es)?$/i.test((await prompt.question(question)).trim());
+  } finally {
+    prompt.close();
+  }
+}
+
+/** Opens the console's page in the browser. Nothing is opened over SSH, where the browser is on another machine. */
+function openBrowser(url: string): Promise<boolean> {
+  if (process.env.SSH_CONNECTION || process.env.SSH_TTY) return Promise.resolve(false);
+  const [command, args] = process.platform === "darwin" ? ["open", [url]] : process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : ["xdg-open", [url]];
+  return new Promise(resolve => {
+    try {
+      const child = spawn(command as string, args as string[], { stdio: "ignore", detached: true });
+      child.once("error", () => resolve(false));
+      child.once("spawn", () => {
+        child.unref();
+        resolve(true);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+const io: Io = {
+  out,
+  note,
+  fetch: (input, init) => fetch(input, init),
+  sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+  openBrowser,
+  confirm,
+  readSecret,
+  interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+};
+
 function services(relayFlag?: string) {
   return (async () => {
     const config = await loadConfig();
-    const transport = new Transport(relayUrl(config, relayFlag));
+    const transport = new Transport(relayUrl(config, relayFlag), { store: files() });
     return { config, transport, payments: new Payments(transport), pricing: new Pricing(transport) };
   })();
-}
-
-async function login() {
-  const key = await readSecret("API key (zkn_...): ");
-  if (!/^zkn_[A-Za-z0-9]{20,}$/.test(key)) throw new Error("That does not look like a ZKnight API key (zkn_...).");
-  const config = await loadConfig();
-  await saveConfig({ ...config, apiKey: key });
-  out(`Saved in ${home()}/config.json (mode 600). Buy tokens with \`zknight tokens buy --usd 5\`.`);
 }
 
 async function buy(usdText: string | undefined, relayFlag?: string) {
@@ -250,7 +290,7 @@ async function verify(flags: { "accept-keys"?: boolean; "no-direct"?: boolean; r
   const relayDirectory = await (await fetch(`${transport.relayUrl}/token-keys`)).json();
   const relayIds = parseDirectory(relayDirectory).map(key => Buffer.from(key.publicKey.id).toString("hex"));
   const relayServer = (await fetch(`${transport.relayUrl}/ohttp-keys`)).headers.get("server") ?? "unknown";
-  const pins = await readPins();
+  const pins = await readPins(transport.store);
 
   out(`Relay     ${transport.relayUrl} (server: ${relayServer})`);
   out(`Gateway   ${API_ORIGIN}`);
@@ -277,7 +317,7 @@ async function verify(flags: { "accept-keys"?: boolean; "no-direct"?: boolean; r
   out(`Pinned on this machine: ${pins.ohttpConfigSha256 ? (pinnedOk ? "same keys" : "DIFFERENT keys") : "nothing yet"}`);
   if (flags["accept-keys"]) {
     if (!same) throw new Error("Not pinning: the relay and the gateway disagree about the keys.");
-    await writePins({ ohttpConfigSha256: sha256Hex(relayKeys), issuerKeyIds: relayIds });
+    await writePins(transport.store, { ohttpConfigSha256: sha256Hex(relayKeys), issuerKeyIds: relayIds });
     out("Pinned the current keys.");
   }
 
@@ -311,6 +351,12 @@ async function main(argv: string[]) {
       pay: { type: "string" },
       "max-usd": { type: "string" },
       json: { type: "boolean" },
+      key: { type: "boolean" },
+      "no-browser": { type: "boolean" },
+      "keep-key": { type: "boolean" },
+      org: { type: "string" },
+      overlap: { type: "string" },
+      yes: { type: "boolean", short: "y" },
       "accept-keys": { type: "boolean" },
       "no-direct": { type: "boolean" },
       "no-scrub": { type: "boolean" },
@@ -319,18 +365,23 @@ async function main(argv: string[]) {
       version: { type: "boolean", short: "v" },
     },
   });
-  const [command, sub] = positionals;
+  const [command, sub, target] = positionals;
   if (values.version) return out(VERSION);
   if (values.help || !command || command === "help") return out(HELP);
   switch (command) {
     case "login":
-      return login();
-    case "logout": {
-      const config = await loadConfig();
-      delete config.apiKey;
-      await saveConfig(config);
-      return out("Forgot the API key.");
-    }
+      // A key piped in (echo $KEY | zknight login) keeps working as before.
+      if (values.key || !process.stdin.isTTY) return loginWithKey(io);
+      return void (await loginWithDevice(io, { browser: !values["no-browser"] }));
+    case "logout":
+      return logout(io, { keepKey: Boolean(values["keep-key"]) });
+    case "whoami":
+      return whoami(io, { json: Boolean(values.json) });
+    case "keys":
+      if (sub === "list" || sub === undefined) return listKeys(io, { org: values.org, json: Boolean(values.json) });
+      if (sub === "rotate") return rotateKey(io, target, { org: values.org, overlap: values.overlap, json: Boolean(values.json) });
+      if (sub === "revoke") return revokeKey(io, target, { org: values.org, yes: Boolean(values.yes) });
+      throw new Error("Use `zknight keys list`, `zknight keys rotate <key>` or `zknight keys revoke <key>`.");
     case "relay": {
       const config = await loadConfig();
       if (sub) {

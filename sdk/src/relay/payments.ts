@@ -1,11 +1,11 @@
 import { randomBytes } from "node:crypto";
-import type { Fields } from "./protocol/bhttp.js";
-import { verifySignature } from "./protocol/blind-rsa.js";
+import type { Fields } from "../protocol/bhttp.js";
+import { verifySignature } from "../protocol/blind-rsa.js";
 import {
   UNIT_NANOS, changePlan, decodeToken, denominationsFor, encodeList, finishToken, fromBase64Url, parseDirectory, prepareToken, toBase64Url,
   tokenHeaders, tokenInput, tokenLimits, valueNanos, type IssuerKey, type PendingToken,
-} from "./protocol/tokens.js";
-import { exclusive, readJson, writeJson } from "./store.js";
+} from "../protocol/tokens.js";
+import type { Store } from "./store.js";
 import { KeyChangedError, RelayError, jsonRequest, readJsonBody, readPins, readText, writePins, type Transport } from "./transport.js";
 
 /**
@@ -25,7 +25,7 @@ export type Wallet = { version: 1; tokens: Stored[]; payments: Payment[]; purcha
 
 export class NoTokensError extends Error {
   constructor() {
-    super("The wallet has no credit tokens. Buy some with `zknight tokens buy --usd 5`.");
+    super("The wallet has no credit tokens. Buy some with `zknight tokens buy --usd 5`, or `wallet.buy()` in the SDK.");
   }
 }
 
@@ -37,14 +37,14 @@ export class GatewayRefusal extends Error {
 
 const FILE = "wallet.json";
 const empty = (): Wallet => ({ version: 1, tokens: [], payments: [], purchases: [] });
-const readWallet = () => readJson<Wallet>(FILE, empty());
+const readWallet = (store: Store) => store.read<Wallet>(FILE, empty());
 
 /** Reads, changes and writes the wallet as one step, alone. */
-function updateWallet<T>(change: (wallet: Wallet) => T): Promise<T> {
-  return exclusive(async () => {
-    const wallet = await readWallet();
+function updateWallet<T>(store: Store, change: (wallet: Wallet) => T): Promise<T> {
+  return store.exclusive(async () => {
+    const wallet = await readWallet(store);
     const result = change(wallet);
-    await writeJson(FILE, wallet);
+    await store.write(FILE, wallet);
     return result;
   });
 }
@@ -96,22 +96,29 @@ export function pickTokens<T extends { denomination: number }>(tokens: readonly 
 
 export type Settlement = { status: "settled" | "released" | "expired" | "unspent" | "pending"; spentNanos: bigint; changeNanos: bigint };
 
+/**
+ * Buys, spends and settles credit tokens through a `Transport`, keeping the wallet and the pinned issuer keys in the
+ * transport's store.
+ */
 export class Payments {
   private issuer: Promise<IssuerKey[]> | null = null;
+  private readonly store: Store;
 
-  constructor(private readonly transport: Transport, private readonly fetcher: typeof fetch = fetch, private readonly pin = true) {}
+  constructor(private readonly transport: Transport) {
+    this.store = transport.store;
+  }
 
   /** The issuer's public keys, fetched through the relay's shared copy and pinned like the Oblivious HTTP key. */
   keys(): Promise<IssuerKey[]> {
     if (!this.issuer) {
       this.issuer = (async () => {
-        const response = await this.fetcher(`${this.transport.relayUrl}/token-keys`, { headers: { accept: "application/private-token-issuer-directory" } });
+        const response = await this.transport.fetcher(`${this.transport.relayUrl}/token-keys`, { headers: { accept: "application/private-token-issuer-directory" } });
         if (!response.ok) throw new RelayError(response.status, `The relay did not return the token issuer's keys (HTTP ${response.status}).`);
         const keys = parseDirectory(await response.json());
-        if (this.pin) {
+        if (this.transport.pin) {
           const ids = keys.map(key => Buffer.from(key.publicKey.id).toString("hex"));
-          const pins = await readPins();
-          if (!pins.issuerKeyIds) await writePins({ ...pins, issuerKeyIds: ids });
+          const pins = await readPins(this.store);
+          if (!pins.issuerKeyIds) await writePins(this.store, { ...pins, issuerKeyIds: ids });
           else if (pins.issuerKeyIds.join() !== ids.join()) {
             throw new KeyChangedError("The token issuer's keys changed since this machine first saw them. Run `zknight verify` and, if the relay and the gateway report the same keys, `zknight verify --accept-keys`.");
           }
@@ -126,13 +133,13 @@ export class Payments {
   }
 
   async wallet(): Promise<Wallet> {
-    return readWallet();
+    return readWallet(this.store);
   }
 
   /** Checks every stored token's signature against the issuer's keys. Returns the indexes of tokens that fail. */
   async invalidTokens(): Promise<number[]> {
     const keys = await this.keys();
-    const wallet = await readWallet();
+    const wallet = await readWallet(this.store);
     return wallet.tokens.flatMap((stored, index) => {
       try {
         const token = decodeToken(fromBase64Url(stored.token));
@@ -157,7 +164,7 @@ export class Payments {
         prepared: batch.map(denomination => storePending(prepareToken(keys[denomination]!))),
         createdAt: new Date().toISOString(),
       };
-      await updateWallet(wallet => void wallet.purchases.push(purchase));
+      await updateWallet(this.store, wallet => void wallet.purchases.push(purchase));
       added += await this.completePurchase(apiKey, purchase);
     }
     return added;
@@ -166,7 +173,7 @@ export class Payments {
   /** Sends purchases a crash or a network failure left unfinished. Same key, same requests: charged once. */
   async resumePurchases(apiKey: string): Promise<bigint> {
     let added = 0n;
-    for (const purchase of (await readWallet()).purchases) added += await this.completePurchase(apiKey, purchase);
+    for (const purchase of (await readWallet(this.store)).purchases) added += await this.completePurchase(apiKey, purchase);
     return added;
   }
 
@@ -181,7 +188,7 @@ export class Payments {
       const refusal = await refusalOf(response);
       // A refusal is final (no credit, a bad key): drop the purchase. Anything else may succeed when sent again.
       if (response.status >= 400 && response.status < 500 && response.status !== 429) {
-        await updateWallet(wallet => {
+        await updateWallet(this.store, wallet => {
           wallet.purchases = wallet.purchases.filter(item => item.idempotencyKey !== purchase.idempotencyKey);
         });
       }
@@ -194,7 +201,7 @@ export class Payments {
       denomination: token.denomination,
       token: toBase64Url(finishToken(keys[token.denomination]!, token, fromBase64Url(String(signatures[index])))),
     }));
-    await updateWallet(wallet => {
+    await updateWallet(this.store, wallet => {
       wallet.tokens.push(...tokens);
       wallet.purchases = wallet.purchases.filter(item => item.idempotencyKey !== purchase.idempotencyKey);
     });
@@ -204,7 +211,7 @@ export class Payments {
   /** Takes tokens worth at least `target` out of the wallet for one request, with change requests and a claim. */
   async reserve(target: bigint): Promise<Payment> {
     const keys = await this.keys();
-    return updateWallet(wallet => {
+    return updateWallet(this.store, wallet => {
       const spent = pickTokens(wallet.tokens, target);
       if (!spent.length) throw new NoTokensError();
       const taken = new Set(spent);
@@ -240,7 +247,7 @@ export class Payments {
   }
 
   private drop(payment: Payment, index: number | null): Promise<void> {
-    return updateWallet(wallet => {
+    return updateWallet(this.store, wallet => {
       if (!wallet.payments.some(item => item.claim === payment.claim)) return;
       wallet.payments = wallet.payments.filter(item => item.claim !== payment.claim);
       wallet.tokens.push(...payment.spent.filter((_, position) => position !== index));
@@ -278,7 +285,7 @@ export class Payments {
         const pending = loadPending(stored);
         return { denomination: pending.denomination, token: toBase64Url(finishToken(keys[pending.denomination]!, pending, fromBase64Url(item.token_response))) };
       });
-      await updateWallet(wallet => {
+      await updateWallet(this.store, wallet => {
         if (!wallet.payments.some(item => item.claim === payment.claim)) return;
         wallet.tokens.push(...tokens);
         wallet.payments = wallet.payments.filter(item => item.claim !== payment.claim);
@@ -292,7 +299,7 @@ export class Payments {
   /** Collects the change of payments a previous run left open. */
   async settleAll(): Promise<Settlement[]> {
     const results: Settlement[] = [];
-    for (const payment of (await readWallet()).payments) {
+    for (const payment of (await readWallet(this.store)).payments) {
       const old = Date.now() - Date.parse(payment.createdAt) > 60_000;
       results.push(await this.settle(payment, old, 15_000));
     }

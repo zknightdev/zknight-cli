@@ -1,9 +1,12 @@
 {
   "name": "zknight",
-  "version": "0.3.0",
-  "description": "ZKnight command line: buy unlinkable credit tokens and run a local proxy that sends model requests through an Oblivious HTTP relay.",
+  "version": "0.4.0",
+  "description": "ZKnight command line: sign in from the terminal, manage API keys, buy unlinkable credit tokens and run a local proxy that sends model requests through an Oblivious HTTP relay.",
   "license": "MIT",
   "type": "module",
+  "workspaces": [
+    "sdk"
+  ],
   "bin": {
     "zknight": "dist/cli.js"
   },
@@ -27,18 +30,18 @@
     "privacy-pass",
     "blind-signatures",
     "llm",
-    "proxy"
+    "proxy",
+    "device-flow"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "npm run build -w @zknight/sdk && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit && tsc --noEmit -p relay",
     "test": "vitest run",
     "check": "npm run typecheck && npm test && npm run build",
     "prepublishOnly": "npm run check"
   },
   "dependencies": {
-    "@hpke/core": "1.10.1",
-    "@hpke/dhkem-x25519": "1.8.1"
+    "@zknight/sdk": "0.1.0"
   },
   "devDependencies": {
     "@cloudflare/privacypass-ts": "0.9.0",

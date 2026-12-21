@@ -1,0 +1,58 @@
+{
+  "name": "@zknight/sdk",
+  "version": "0.1.0",
+  "description": "Typed TypeScript client for the ZKnight API, with an optional path that seals requests through an Oblivious HTTP relay and pays with blind-signature credit tokens.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": {
+      "zknight-source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./relay": {
+      "zknight-source": "./src/relay/index.ts",
+      "types": "./dist/relay/index.d.ts",
+      "default": "./dist/relay/index.js"
+    },
+    "./protocol/*": {
+      "zknight-source": "./src/protocol/*.ts",
+      "types": "./dist/protocol/*.d.ts",
+      "default": "./dist/protocol/*.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.11"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zknightdev/zknight-cli.git",
+    "directory": "sdk"
+  },
+  "homepage": "https://docs.zknight.run/sdks/sdk",
+  "keywords": [
+    "zknight",
+    "llm",
+    "openai-compatible",
+    "anthropic-compatible",
+    "oblivious-http",
+    "ohttp",
+    "privacy-pass",
+    "blind-signatures"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@hpke/core": "1.10.1",
+    "@hpke/dhkem-x25519": "1.8.1"
+  }
+}

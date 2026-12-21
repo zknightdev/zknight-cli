@@ -8,7 +8,7 @@ your tool ──▶ zknight proxy (127.0.0.1) ──▶ relay (Cloudflare) ─�
               attaches tokens               not the content         not your address or account
 ```
 
-This repository holds the CLI and the relay. The gateway half runs in the ZKnight API; its protocol code is the same as [`src/protocol`](src/protocol).
+This repository holds the CLI, the relay and the TypeScript SDK, [`@zknight/sdk`](sdk), which the CLI is built on. The gateway half runs in the ZKnight API; its protocol code is the same as [`sdk/src/protocol`](sdk/src/protocol).
 
 ## What it uses
 
@@ -28,7 +28,7 @@ npm install -g zknight
 ## Use it with Claude Code
 
 ```bash
-zknight login                 # paste an API key from app.zknight.run; it is read without echo
+zknight login                 # approve a code in the console; the CLI gets an API key
 zknight tokens buy --usd 5    # spends $5 of your organization's credit on tokens
 zknight proxy                 # leave it running
 ```
@@ -43,6 +43,29 @@ claude
 `zknight env opencode` prints the provider block for `opencode.json` instead.
 
 The API key is used for one thing: buying tokens, through the relay. Requests paid with tokens carry no key. `zknight proxy --pay key` sends the key inside the sealed request instead; the gateway then knows the organization, and the relay still does not see the content.
+
+## Sign in and manage keys
+
+`zknight login` uses the OAuth 2.0 device flow (RFC 8628), the way you sign in to a TV app. It prints a code such as `BCDF-GHJK` and opens the console's `/cli` page; you sign in there, check that the code matches, pick the organization, and approve. The CLI then receives two things, once:
+
+- an API key with the scopes `inference` and `models:read`, for buying tokens and `--pay key`;
+- a session of its own (`zks_...`), which manages keys with your role in the organization. API keys never manage keys.
+
+Both are saved in `config.json` in `~/.config/zknight` (or `$ZKNIGHT_HOME`), mode 600. The session lasts 90 days, or 30 without use, and shows in the console under Settings, Your sessions, where you can end it.
+
+```bash
+zknight login --no-browser    # print the URL instead of opening it (over SSH it never opens one)
+zknight whoami                # the session and your organizations
+zknight keys list             # keys in the organization; the one this CLI uses is marked
+zknight keys rotate ci --overlap 1h    # new secret, shown once; the old one works for an hour
+zknight keys revoke ci        # asks first; --yes without a terminal
+zknight logout                # revokes the key login created and ends the session
+zknight logout --keep-key     # ends the session, keeps the key on this machine
+```
+
+Keys are named by ID, name, or the first 6 or more characters of the ID. Rotating the CLI's own key saves the new secret instead of printing it. Developers manage only keys they created; admins and owners manage every key, as in the console. Credit tokens stay in the wallet when you sign out: they belong to no account.
+
+To use a key you already have, `zknight login --key` asks for it without echo, and `echo "$KEY" | zknight login` reads it from stdin. The key's checksum is checked before it is saved. Set `ZKNIGHT_CONSOLE_URL` to sign in to another console.
 
 ## What the proxy takes out of requests
 
@@ -95,7 +118,7 @@ zknight verify
 
 It fetches the gateway's keys through the relay and directly, compares them, checks every token in the wallet against them, and sends one sealed request. The CLI pins the keys the first time it uses them. If they change later, it stops and asks you to check them with `zknight verify` and accept them with `zknight verify --accept-keys`. Add `--no-direct` to skip the direct request.
 
-You can also read the code that runs on each side: the relay is [`relay/src/index.ts`](relay/src/index.ts), deployed from this repository, and the protocol is [`src/protocol`](src/protocol).
+You can also read the code that runs on each side: the relay is [`relay/src/index.ts`](relay/src/index.ts), deployed from this repository, and the protocol is [`sdk/src/protocol`](sdk/src/protocol).
 
 ## What each side sees
 
@@ -129,8 +152,10 @@ Then run `zknight verify`: it fetches the gateway's keys through your relay and 
 
 ```bash
 npm install
-npm run check     # typecheck, tests, build
+npm run check     # typecheck, tests, build (the SDK first, then the CLI)
 ```
+
+The repository is an npm workspace: the CLI at the root and the SDK in [`sdk`](sdk). In development, TypeScript and the tests read the SDK's sources through the `zknight-source` export condition; the built CLI imports the SDK's build.
 
 The tests run the real relay code in front of an in-memory gateway, and check that the gateway receives only `content-type` and `incremental` from the relay, and no key with a token-paid request.
 

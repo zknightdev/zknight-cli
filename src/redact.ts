@@ -99,6 +99,7 @@ const DETECTORS: Detector[] = [
   token("Hugging Face token", "hf_[A-Za-z0-9]{30,}"),
   token("SendGrid key", "SG\\.[A-Za-z0-9_\\-]{22}\\.[A-Za-z0-9_\\-]{43}"),
   token("ZKnight API key", "zkn_[A-Za-z0-9]{20,}"),
+  token("ZKnight CLI session", "zks_[A-Za-z0-9_\\-]{43}", realValue),
   token("JWT", "eyJ[A-Za-z0-9_\\-]{8,}\\.eyJ[A-Za-z0-9_\\-]{8,}\\.[A-Za-z0-9_\\-]{8,}", realValue),
   {
     label: "private key",

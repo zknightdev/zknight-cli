@@ -1,13 +1,13 @@
 import { createHash, generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
 import { handle as relay } from "../../relay/src/index.js";
-import { ResponseEncoder, decodeRequest, type BinaryRequest, type Fields } from "../../src/protocol/bhttp.js";
-import { blindSign, rsaPublicKey, verifySignature } from "../../src/protocol/blind-rsa.js";
-import { GatewayKey, encodeKeyConfigs, mediaTypes } from "../../src/protocol/ohttp.js";
+import { ResponseEncoder, decodeRequest, type BinaryRequest, type Fields } from "../../sdk/src/protocol/bhttp.js";
+import { blindSign, rsaPublicKey, verifySignature } from "../../sdk/src/protocol/blind-rsa.js";
+import { GatewayKey, encodeKeyConfigs, mediaTypes } from "../../sdk/src/protocol/ohttp.js";
 import {
   CHALLENGE_DIGEST, DENOMINATIONS, TOKEN_BYTES, TOKEN_REQUEST_BYTES, UNIT_NANOS, assignChange, decodeList, decodeToken, decodeTokenRequest,
   directoryOf, fromBase64Url, toBase64Url, tokenInput, truncatedKeyId, valueNanos, type IssuerKey,
-} from "../../src/protocol/tokens.js";
-import { concat } from "../../src/protocol/wire.js";
+} from "../../sdk/src/protocol/tokens.js";
+import { concat } from "../../sdk/src/protocol/wire.js";
 
 /**
  * A stand-in for the ZKnight gateway with the real relay in front of it: enough of the token and Oblivious HTTP
@@ -17,7 +17,8 @@ import { concat } from "../../src/protocol/wire.js";
 
 export const RELAY = "https://relay.test";
 export const GATEWAY = "https://gateway.test";
-export const API_KEY = "zkn_testkeytestkeytestkey0000";
+/** A key in the real format, checksum included, so the SDK and `zknight login --key` accept it. */
+export const API_KEY = "zkn_TestKeyForTheFakeGateway0123456789abcdefghi2qLXts";
 
 type SigningKey = IssuerKey & { privateKey: KeyObject };
 type Answer = { status: number; headers: Fields; body: Uint8Array };

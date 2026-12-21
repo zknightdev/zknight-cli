@@ -11,8 +11,9 @@
     "isolatedModules": true,
     "verbatimModuleSyntax": false,
     "types": ["node"],
+    "customConditions": ["zknight-source"],
     "outDir": "dist",
     "rootDir": "."
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
+  "include": ["src/**/*.ts", "sdk/src/**/*.ts", "tests/**/*.ts", "vitest.config.ts"]
 }

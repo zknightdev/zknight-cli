@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { ResponseEncoder, ResponseParser, decodeRequest, decodeResponse, encodeRequest, encodeResponse, type ResponseEvent } from "../src/protocol/bhttp.js";
-import { GatewayKey, ObliviousClient, decodeKeyConfigs, encodeKeyConfig, encodeKeyConfigs } from "../src/protocol/ohttp.js";
-import { ByteQueue, concat, encodeVarint } from "../src/protocol/wire.js";
+import { ResponseEncoder, ResponseParser, decodeRequest, decodeResponse, encodeRequest, encodeResponse, type ResponseEvent } from "../sdk/src/protocol/bhttp.js";
+import { GatewayKey, ObliviousClient, decodeKeyConfigs, encodeKeyConfig, encodeKeyConfigs } from "../sdk/src/protocol/ohttp.js";
+import { ByteQueue, concat, encodeVarint } from "../sdk/src/protocol/wire.js";
 
 const hex = (value: string) => Uint8Array.from(Buffer.from(value.replace(/\s+/g, ""), "hex"));
 const toHex = (value: Uint8Array) => Buffer.from(value).toString("hex");

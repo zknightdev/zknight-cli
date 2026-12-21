@@ -1,0 +1,267 @@
+import { APIConnectionError, APIError, APITimeoutError, APIUserAbortError, InvalidKeyFormatError, ZKnightError } from "./errors.js";
+import { parseKey } from "./key.js";
+import { Stream } from "./streaming.js";
+import type {
+  ChatCompletion, ChatCompletionChunk, ChatCompletionCreateParams, ChatCompletionCreateParamsNonStreaming, ChatCompletionCreateParamsStreaming,
+  EmbeddingCreateParams, EmbeddingList, Message, MessageCountTokensParams, MessageCreateParams, MessageCreateParamsNonStreaming,
+  MessageCreateParamsStreaming, MessageStreamEvent, MessageTokensCount, Model, ModelList, Response as ApiResponse, ResponseCreateParams,
+  ResponseCreateParamsNonStreaming, ResponseCreateParamsStreaming, ResponseStreamEvent,
+} from "./types.js";
+
+export const DEFAULT_BASE_URL = "https://api.zknight.run/v1";
+/** The Anthropic API version sent with /v1/messages requests. */
+export const ANTHROPIC_VERSION = "2023-06-01";
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export type ClientOptions = {
+  /** A zkn_ key. Defaults to the ZKNIGHT_API_KEY environment variable. Not used with `relay`. */
+  apiKey?: string;
+  /** Defaults to ZKNIGHT_BASE_URL, else https://api.zknight.run/v1. */
+  baseURL?: string;
+  /**
+   * Send every request sealed through the Oblivious HTTP relay, from `relay()` in `@zknight/sdk/relay`. The relay
+   * pays with credit tokens or with its own key; this client then sends no key of its own.
+   */
+  relay?: { fetch: FetchLike };
+  /** A fetch to use in place of the global one. */
+  fetch?: FetchLike;
+  /** How many times to retry a request that failed in a way a retry can fix. Default 2. */
+  maxRetries?: number;
+  /** Milliseconds to wait for an answer (for a stream, for its first byte) before giving up. Default 600000. */
+  timeout?: number;
+  /** Headers sent with every request. */
+  defaultHeaders?: Record<string, string>;
+};
+
+export type RequestOptions = {
+  signal?: AbortSignal;
+  timeout?: number;
+  maxRetries?: number;
+  /** Sent as Idempotency-Key, the same on every retry. A fresh one is made for each POST when left out. */
+  idempotencyKey?: string;
+  headers?: Record<string, string>;
+};
+
+const env = (name: string): string | undefined => (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env?.[name];
+const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+const TIMEOUT = Symbol("timeout");
+
+/** Statuses a retry can fix. 402 is never retried: it needs credit or a higher limit, not another attempt. */
+function retryable(status: number, code: string | null): boolean {
+  if (status === 409) return code === "request_in_progress";
+  return status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+
+/** Retry-After in seconds or as an HTTP date, at most a minute; else exponential backoff with jitter. */
+function retryDelay(headers: Headers | null, attempt: number): number {
+  const header = headers?.get("retry-after");
+  if (header) {
+    const seconds = Number(header);
+    const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header) - Date.now();
+    if (Number.isFinite(ms) && ms >= 0 && ms <= 60_000) return ms;
+  }
+  return Math.min(500 * 2 ** attempt, 8_000) * (1 - Math.random() * 0.25);
+}
+
+function validBaseUrl(value: string): string {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new ZKnightError(`The base URL ${JSON.stringify(value)} is not a URL.`);
+  }
+  const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  if (url.protocol !== "https:" && !local) throw new ZKnightError("The base URL must use https.");
+  return url.origin + url.pathname.replace(/\/+$/, "");
+}
+
+/** A list that can be awaited whole or iterated item by item with `for await`. */
+export class ListPromise<Item, List extends { data: Item[] }> implements PromiseLike<List>, AsyncIterable<Item> {
+  private promise: Promise<List> | null = null;
+
+  constructor(private readonly load: () => Promise<List>) {}
+
+  private loaded(): Promise<List> {
+    this.promise ??= this.load();
+    return this.promise;
+  }
+
+  then<A = List, B = never>(onfulfilled?: ((value: List) => A | PromiseLike<A>) | null, onrejected?: ((reason: unknown) => B | PromiseLike<B>) | null): Promise<A | B> {
+    return this.loaded().then(onfulfilled, onrejected);
+  }
+
+  async *[Symbol.asyncIterator](): AsyncIterator<Item> {
+    yield* (await this.loaded()).data;
+  }
+}
+
+/**
+ * The ZKnight API v1 client: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the
+ * Anthropic format, and the model list.
+ *
+ * ```ts
+ * const client = new ZKnight(); // reads ZKNIGHT_API_KEY
+ * const reply = await client.chat.completions.create({ model: "openai/gpt-oss-120b", messages: [{ role: "user", content: "Hi" }] });
+ * ```
+ */
+export class ZKnight {
+  readonly baseURL: string;
+  readonly maxRetries: number;
+  readonly timeout: number;
+  private readonly apiKey: string | null;
+  private readonly fetcher: FetchLike;
+  private readonly defaultHeaders: Record<string, string>;
+
+  constructor(options: ClientOptions = {}) {
+    this.baseURL = validBaseUrl(options.baseURL ?? env("ZKNIGHT_BASE_URL") ?? DEFAULT_BASE_URL);
+    this.maxRetries = options.maxRetries ?? 2;
+    this.timeout = options.timeout ?? 600_000;
+    this.defaultHeaders = options.defaultHeaders ?? {};
+    if (options.relay) {
+      this.apiKey = null;
+      this.fetcher = options.relay.fetch;
+    } else {
+      const key = options.apiKey ?? env("ZKNIGHT_API_KEY");
+      if (!key) throw new ZKnightError("No API key. Pass apiKey, set ZKNIGHT_API_KEY, or send requests through the relay.");
+      const parsed = parseKey(key);
+      if (!parsed.ok) throw new InvalidKeyFormatError(parsed.reason);
+      this.apiKey = parsed.key;
+      const fetcher = options.fetch;
+      this.fetcher = fetcher ?? ((input, init) => fetch(input, init));
+    }
+  }
+
+  readonly models = {
+    /** The models this key can call. Await it for the list, or iterate it with `for await`. */
+    list: (options?: RequestOptions): ListPromise<Model, ModelList> => new ListPromise(() => this.json<ModelList>("GET", "/models", undefined, options)),
+    /** One model by its ID, such as `anthropic/claude-fable-5.2`. */
+    retrieve: (id: string, options?: RequestOptions): Promise<Model> =>
+      this.json<Model>("GET", `/models/${id.split("/").map(encodeURIComponent).join("/")}`, undefined, options),
+  };
+
+  readonly chat = {
+    completions: {
+      create: ((params: ChatCompletionCreateParams, options?: RequestOptions) =>
+        params.stream ? this.stream("/chat/completions", params, options) : this.json("POST", "/chat/completions", params, options)) as {
+        (params: ChatCompletionCreateParamsStreaming, options?: RequestOptions): Promise<Stream<ChatCompletionChunk>>;
+        (params: ChatCompletionCreateParamsNonStreaming, options?: RequestOptions): Promise<ChatCompletion>;
+        (params: ChatCompletionCreateParams, options?: RequestOptions): Promise<ChatCompletion | Stream<ChatCompletionChunk>>;
+      },
+    },
+  };
+
+  readonly messages = {
+    create: ((params: MessageCreateParams, options?: RequestOptions) => {
+      const anthropic = this.anthropic(options);
+      return params.stream ? this.stream("/messages", params, anthropic) : this.json("POST", "/messages", params, anthropic);
+    }) as {
+      (params: MessageCreateParamsStreaming, options?: RequestOptions): Promise<Stream<MessageStreamEvent>>;
+      (params: MessageCreateParamsNonStreaming, options?: RequestOptions): Promise<Message>;
+      (params: MessageCreateParams, options?: RequestOptions): Promise<Message | Stream<MessageStreamEvent>>;
+    },
+    /** Counts a request's input tokens without running it. Free. */
+    countTokens: (params: MessageCountTokensParams, options?: RequestOptions): Promise<MessageTokensCount> =>
+      this.json("POST", "/messages/count_tokens", params, this.anthropic(options)),
+  };
+
+  readonly responses = {
+    create: ((params: ResponseCreateParams, options?: RequestOptions) =>
+      params.stream ? this.stream("/responses", params, options) : this.json("POST", "/responses", params, options)) as {
+      (params: ResponseCreateParamsStreaming, options?: RequestOptions): Promise<Stream<ResponseStreamEvent>>;
+      (params: ResponseCreateParamsNonStreaming, options?: RequestOptions): Promise<ApiResponse>;
+      (params: ResponseCreateParams, options?: RequestOptions): Promise<ApiResponse | Stream<ResponseStreamEvent>>;
+    },
+  };
+
+  readonly embeddings = {
+    create: (params: EmbeddingCreateParams, options?: RequestOptions): Promise<EmbeddingList> => this.json("POST", "/embeddings", params, options),
+  };
+
+  private anthropic(options: RequestOptions = {}): RequestOptions {
+    return { ...options, headers: { "anthropic-version": ANTHROPIC_VERSION, ...options.headers } };
+  }
+
+  private async json<T>(method: "GET" | "POST", path: string, body: unknown, options: RequestOptions = {}): Promise<T> {
+    const { response, timedOut, done } = await this.send(method, path, body, options);
+    try {
+      const text = await response.text();
+      try {
+        return JSON.parse(text) as T;
+      } catch {
+        throw new APIError(response.status, undefined, `The API answered HTTP ${response.status} with a body that is not JSON.`, response.headers);
+      }
+    } catch (error) {
+      if (error instanceof ZKnightError) throw error;
+      if (options.signal?.aborted) throw new APIUserAbortError();
+      if (timedOut()) throw new APITimeoutError(options.timeout ?? this.timeout);
+      throw new APIConnectionError("The connection broke while reading the answer.", { cause: error });
+    } finally {
+      done();
+    }
+  }
+
+  private async stream<Event>(path: string, body: unknown, options: RequestOptions = {}): Promise<Stream<Event>> {
+    const { response, controller, done } = await this.send("POST", path, body, options);
+    // The timeout covers the wait for the first byte; a stream may then run as long as the model writes.
+    done();
+    options.signal?.addEventListener("abort", () => controller.abort(), { once: true });
+    return new Stream<Event>(response, controller);
+  }
+
+  /** Sends one request, retrying what a retry can fix. Resolves with a successful response; throws an APIError otherwise. */
+  private async send(method: "GET" | "POST", path: string, body: unknown, options: RequestOptions) {
+    const maxRetries = options.maxRetries ?? this.maxRetries;
+    const timeout = options.timeout ?? this.timeout;
+    const headers: Record<string, string> = { accept: "application/json", ...this.defaultHeaders, ...options.headers };
+    if (this.apiKey) headers.authorization = `Bearer ${this.apiKey}`;
+    if (method === "POST") {
+      headers["content-type"] = "application/json";
+      headers["idempotency-key"] = options.idempotencyKey ?? `sdk_${crypto.randomUUID()}`;
+    }
+    const encoded = body === undefined ? undefined : JSON.stringify(body);
+
+    for (let attempt = 0; ; attempt++) {
+      if (options.signal?.aborted) throw new APIUserAbortError();
+      const controller = new AbortController();
+      const onAbort = () => controller.abort();
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => controller.abort(TIMEOUT), timeout);
+      const done = () => {
+        clearTimeout(timer);
+        options.signal?.removeEventListener("abort", onAbort);
+      };
+      const timedOut = () => controller.signal.reason === TIMEOUT;
+
+      let response: Response;
+      try {
+        response = await this.fetcher(this.baseURL + path, { method, headers, body: encoded, signal: controller.signal });
+      } catch (error) {
+        done();
+        if (options.signal?.aborted) throw new APIUserAbortError();
+        const failure = timedOut() ? new APITimeoutError(timeout) : error instanceof ZKnightError ? error : new APIConnectionError(undefined, { cause: error });
+        if (failure instanceof APIConnectionError && attempt < maxRetries) {
+          await sleep(retryDelay(null, attempt));
+          continue;
+        }
+        throw failure;
+      }
+      if (response.ok) return { response, controller, timedOut, done };
+
+      const text = await response.text().catch(() => "");
+      done();
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+      const error = APIError.from(response.status, parsed, response.headers);
+      if (attempt < maxRetries && retryable(response.status, error.code)) {
+        await sleep(retryDelay(response.headers, attempt));
+        continue;
+      }
+      throw error;
+    }
+  }
+}

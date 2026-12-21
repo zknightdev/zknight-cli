@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
-import { ResponseParser, encodeRequest, type Fields, type ResponseEvent } from "./protocol/bhttp.js";
-import { ObliviousClient, decodeKeyConfigs, mediaTypes, type ChunkedResponseOpener } from "./protocol/ohttp.js";
-import { readJson, writeJson } from "./store.js";
+import { ResponseParser, encodeRequest, type Fields, type ResponseEvent } from "../protocol/bhttp.js";
+import { ObliviousClient, decodeKeyConfigs, mediaTypes, type ChunkedResponseOpener } from "../protocol/ohttp.js";
+import { ZKnightError } from "../errors.js";
+import { FileStore, type Store } from "./store.js";
 
 /** The gateway's name inside sealed requests. The relay never sees it. */
 export const AUTHORITY = "api.zknight.run";
+/** Where the gateway lives. The relay forwards to it; key checks also read its public keys directly. */
+export const API_ORIGIN = "https://api.zknight.run";
+/** The public Oblivious HTTP relay, run on a different provider from the gateway. */
+export const DEFAULT_RELAY_URL = "https://zknight-relay.zknight.workers.dev";
 
 export type InnerRequest = { method: string; path: string; headers: Fields; body?: Uint8Array };
 export type InnerResponse = { status: number; headers: Fields; header(name: string): string | null; body: ReadableStream<Uint8Array> };
@@ -15,13 +20,28 @@ export class RelayError extends Error {
   }
 }
 
-export class KeyChangedError extends Error {}
+/** The gateway's keys differ from the ones pinned on first use. See `TransportOptions.pin`. Not retried. */
+export class KeyChangedError extends ZKnightError {
+  override name = "KeyChangedError";
+}
 
-type Pinned = { ohttpConfigSha256?: string; issuerKeyIds?: string[] };
+export type Pins = { ohttpConfigSha256?: string; issuerKeyIds?: string[] };
 const PIN_FILE = "keys.json";
-export const readPins = () => readJson<Pinned>(PIN_FILE, {});
-export const writePins = (pins: Pinned) => writeJson(PIN_FILE, pins);
+export const readPins = (store: Store) => store.read<Pins>(PIN_FILE, {});
+export const writePins = (store: Store, pins: Pins) => store.write(PIN_FILE, pins);
 export const sha256Hex = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+export type TransportOptions = {
+  /** The fetch to reach the relay with. Defaults to the global fetch. */
+  fetch?: typeof fetch;
+  /** Where pinned keys (and, for `Payments`, the wallet) are kept. Defaults to a `FileStore` in the CLI's folder. */
+  store?: Store;
+  /**
+   * Pin the gateway's keys on first use and refuse different ones later (default true). A gateway that gave each
+   * client its own key could tell clients apart; pinning turns that into an error instead of a silent link.
+   */
+  pin?: boolean;
+};
 
 /**
  * Sends requests to the gateway through the relay with Oblivious HTTP: each request is sealed to the gateway's
@@ -34,8 +54,15 @@ export const sha256Hex = (bytes: Uint8Array) => createHash("sha256").update(byte
  */
 export class Transport {
   private client: Promise<ObliviousClient> | null = null;
+  readonly fetcher: typeof fetch;
+  readonly store: Store;
+  readonly pin: boolean;
 
-  constructor(readonly relayUrl: string, private readonly fetcher: typeof fetch = fetch, private readonly pin = true) {}
+  constructor(readonly relayUrl: string = DEFAULT_RELAY_URL, options: TransportOptions = {}) {
+    this.fetcher = options.fetch ?? ((input, init) => fetch(input, init));
+    this.store = options.store ?? new FileStore();
+    this.pin = options.pin ?? true;
+  }
 
   async keyConfig(): Promise<Uint8Array> {
     const response = await this.fetcher(`${this.relayUrl}/ohttp-keys`, { headers: { accept: mediaTypes.keys } });
@@ -51,9 +78,9 @@ export class Transport {
       this.client = (async () => {
         const bytes = await this.keyConfig();
         if (this.pin) {
-          const pins = await readPins();
           const digest = sha256Hex(bytes);
-          if (!pins.ohttpConfigSha256) await writePins({ ...pins, ohttpConfigSha256: digest });
+          const pins = await readPins(this.store);
+          if (!pins.ohttpConfigSha256) await writePins(this.store, { ...pins, ohttpConfigSha256: digest });
           else if (pins.ohttpConfigSha256 !== digest) {
             throw new KeyChangedError("The gateway's Oblivious HTTP key changed since this machine first saw it. Run `zknight verify` and, if the relay and the gateway report the same key, `zknight verify --accept-keys`.");
           }

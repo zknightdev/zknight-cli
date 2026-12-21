@@ -3,13 +3,11 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { Payments, pickTokens, walletValue } from "../src/payments.js";
-import { Pricing } from "../src/pricing.js";
-import { startProxy, unitsFromUsd, type RunningProxy } from "../src/proxy.js";
+import { UNIT_NANOS, decodeToken, fromBase64Url, valueNanos } from "@zknight/sdk/protocol/tokens";
+import { Payments, Pricing, Transport, pickTokens, unitsFromUsd, walletValue } from "@zknight/sdk/relay";
+import { startProxy, type RunningProxy } from "../src/proxy.js";
 import { REDACTION_NOTE } from "../src/redact.js";
 import { Scrubber } from "../src/scrub.js";
-import { UNIT_NANOS, decodeToken, fromBase64Url, valueNanos } from "../src/protocol/tokens.js";
-import { Transport } from "../src/transport.js";
 import { API_KEY, RELAY, fakeGateway } from "./support/fake-gateway.js";
 
 const SECRET = "zkp_test_secret";
@@ -36,8 +34,8 @@ afterEach(async () => {
 });
 
 function services(fetcher: typeof fetch = fake.fetcher) {
-  const transport = new Transport(RELAY, fetcher);
-  return { transport, payments: new Payments(transport, fetcher), pricing: new Pricing(transport) };
+  const transport = new Transport(RELAY, { fetch: fetcher });
+  return { transport, payments: new Payments(transport), pricing: new Pricing(transport) };
 }
 
 async function running(pay: "tokens" | "key" = "tokens") {

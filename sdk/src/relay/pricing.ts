@@ -1,4 +1,4 @@
-import { UNIT_NANOS } from "./protocol/tokens.js";
+import { UNIT_NANOS } from "../protocol/tokens.js";
 import { readJsonBody, type Transport } from "./transport.js";
 
 /**
