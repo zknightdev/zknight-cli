@@ -78,6 +78,46 @@ jobs:
 
       - run: npm run check
 
+      # When the trusted publishing login fails, npm falls back to the blank token setup-node writes and only
+      # reports E401. This step asks for the same login first and says why it failed. It prints the claims
+      # npm matches against the package's trusted publisher, never a token. A refused login is reported here
+      # and left for the next step to fail on, so this check can never block a release npm itself would accept.
+      - name: Check the trusted publishing login
+        working-directory: ${{ steps.package.outputs.dir }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { readFileSync } from "node:fs";
+          const { ACTIONS_ID_TOKEN_REQUEST_URL: url, ACTIONS_ID_TOKEN_REQUEST_TOKEN: bearer } = process.env;
+          if (!url || !bearer) {
+            console.log("::error::GitHub gave this job no OIDC token. The job needs id-token: write in its permissions.");
+            process.exit(1);
+          }
+          const name = JSON.parse(readFileSync("package.json", "utf8")).name;
+          const request = new URL(url);
+          request.searchParams.append("audience", "npm:registry.npmjs.org");
+          const issued = await fetch(request, { headers: { Authorization: `Bearer ${bearer}` } });
+          if (!issued.ok) {
+            console.log(`::error::GitHub refused the OIDC token request: HTTP ${issued.status}.`);
+            process.exit(1);
+          }
+          const { value } = await issued.json();
+          const claims = JSON.parse(Buffer.from(value.split(".")[1], "base64url").toString("utf8"));
+          const shown = { repository: claims.repository, workflow_ref: claims.workflow_ref, environment: claims.environment ?? "(none)" };
+          console.log(`Claims npm matches for ${name}: ${JSON.stringify(shown)}`);
+          const exchange = await fetch(`https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/${encodeURIComponent(name)}`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${value}` },
+          });
+          if (exchange.ok) {
+            console.log(`npm accepts the trusted publishing login for ${name}.`);
+          } else {
+            let message = "";
+            try { message = (await exchange.json()).message ?? ""; } catch {}
+            console.log(`::error::npm refused the trusted publishing login for ${name}: HTTP ${exchange.status} ${message}`);
+            console.log("The package's trusted publisher on npmjs.com must match the claims above exactly: user, repository, workflow file and environment.");
+          }
+          EOF
+
       - name: Stage the release
         working-directory: ${{ steps.package.outputs.dir }}
         run: npm stage publish .
