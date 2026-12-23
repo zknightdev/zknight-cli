@@ -1,6 +1,6 @@
 # zknight-sdk
 
-A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `zknight-sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key. Redaction, off by default, replaces secrets, personal details, card numbers, IBANs and words you list with placeholders on your machine before a request is sent. The `exposure` option limits requests to providers that declare zero retention.
+A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `zknight-sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key. Redaction, off by default, replaces secrets, personal details, card numbers, IBANs and words you list with placeholders on your machine before a request is sent. The `exposure` option limits requests to providers that declare zero retention, and the `path` option refuses to send anything outside the relay.
 
 Node.js 20.11 or later. The main entry point has no Node.js imports and needs only `fetch` and Web Crypto; the relay entry point needs Node.js.
 
@@ -46,7 +46,7 @@ for await (const event of stream) {
 | `client.messages.countTokens(params)` | `POST /v1/messages/count_tokens` |
 | `client.embeddings.create(params)` | `POST /v1/embeddings` |
 
-Every method takes a second argument with `signal`, `timeout`, `maxRetries`, `idempotencyKey`, `headers`, `redact` and `exposure`.
+Every method takes a second argument with `signal`, `timeout`, `maxRetries`, `idempotencyKey`, `headers`, `redact`, `exposure` and `path`.
 
 ## Redact before sending
 
@@ -136,6 +136,7 @@ Errors from the API are thrown as `APIError` subclasses with the gateway's stabl
 | Class | Status | Retried |
 | --- | --- | --- |
 | `ExposureUnavailableError` (not an `APIError`) | refused on your machine, or an answer that does not confirm the level | no |
+| `PathUnavailableError` (not an `APIError`) | refused on your machine: `path: "relay"` on a client that does not use the relay | no |
 | `BadRequestError` | 400 | no |
 | `AuthenticationError` | 401 | no |
 | `PaymentRequiredError` | 402: credit, a monthly limit, or token value | no |
@@ -178,7 +179,35 @@ An empty wallet answers 402 with the code `no_tokens`. A failure of the relay it
 
 Read every paid stream to its end, or call `stream.abort()`: the change is collected when the stream ends. A stream left unread keeps its tokens pending until a later run collects the change. `sealed.fetch` is a plain fetch for `https://api.zknight.run/v1/...` URLs, so other HTTP clients that take a fetch can use the relay too.
 
-What the relay path does not hide: one team runs both the relay and the gateway, on separate providers; timing and size can still link requests; and the model provider sees each prompt. Details: https://docs.zknight.run/privacy/overview
+### Require the relay
+
+A client without a `relay` sends requests directly, with the API key from `ZKNIGHT_API_KEY`. So when `relay` turns out to be undefined, because a setting is missing for example, requests go out directly and nothing says so. Set `path` to rule that out:
+
+```ts
+const client = new ZKnight({
+  relay: sealed,
+  path: "relay", // through the relay, or not at all
+  exposure: "zero-retention", // and only to providers that declare it
+});
+```
+
+- **On the client,** `path: "relay"` throws `PathUnavailableError` when the client is created without a relay.
+- **On one request,** in a method's second argument, it refuses that request unless the client sends through the relay. Use it in code that is handed a client it did not create. It does not switch a direct client to the relay.
+
+The check runs on your machine, because only your machine can make it: by the time the gateway could refuse a direct request, it has seen your address and your key. It comes before anything is sent, the model lookup for `exposure` included, so `sent` on the error is always `false`. It looks at the function that sends, so a relay that `relay()` did not make is refused, and so is a wrapper around its `fetch`. When the relay fails, the request fails: the client never tries the direct path instead.
+
+What the gateway still learns depends on how the relay pays:
+
+| Relay | Your network address | Your organization |
+| --- | --- | --- |
+| `pay: "tokens"`, the default | Not sent to the gateway | Not sent with the request |
+| `pay: "key"` | Not sent to the gateway | Known from the key |
+
+`path` accepts both. It covers the route a request takes, not who pays for it.
+
+### What it does not hide
+
+One team runs both the relay and the gateway, on separate providers; timing and size can still link requests; and the model provider sees each prompt. Details: https://docs.zknight.run/privacy/overview
 
 ## License
 

@@ -1,6 +1,7 @@
 import { APIConnectionError, APIError, APITimeoutError, APIUserAbortError, ExposureUnavailableError, InvalidKeyFormatError, ZKnightError } from "./errors.js";
 import { EXPOSURE_HEADER, ExposureCheck, SERVED_EXPOSURE_HEADER, confirmExposure, exposureOption, modelPath, servedExposure, type Exposure, type ServedExposure } from "./exposure.js";
 import { parseKey } from "./key.js";
+import { pathOption, requirePath, type RequiredPath } from "./path.js";
 import { Redactor, type PreparedRequest, type RedactOptions } from "./redact/index.js";
 import { Stream } from "./streaming.js";
 import type {
@@ -46,6 +47,11 @@ export type ClientOptions = {
    * answer that does not confirm it. Checking needs the `models:read` scope on the key. Default: `"standard"`.
    */
   exposure?: Exposure;
+  /**
+   * `"relay"`: every request goes through `relay`, or the client is not created. Without it, a `relay` that turns out to
+   * be undefined leaves a client that sends directly with ZKNIGHT_API_KEY. Throws `PathUnavailableError`.
+   */
+  path?: RequiredPath;
   /** Called with the level an answer reports in `X-ZKnight-Exposure`, when it reports one. */
   onExposure?: (served: ServedExposure, context: { path: string }) => void;
 };
@@ -61,6 +67,11 @@ export type RequestOptions = {
   redact?: boolean | RedactOptions;
   /** The exposure this request accepts, in place of the client's setting. It wins over a `ZKnight-Exposure` header in `headers`. */
   exposure?: Exposure;
+  /**
+   * `"relay"`: refuse this request with `PathUnavailableError`, before anything is sent, unless this client sends through
+   * the relay. It does not switch a client that sends directly to the relay.
+   */
+  path?: RequiredPath;
 };
 
 const redaction = (options: RedactOptions) => ({ redactor: new Redactor(options), options });
@@ -161,17 +172,19 @@ export class ZKnight {
     // "standard" is what a request gets anyway, so on the client it does not undo a header that asks for more.
     this.exposure = exposure === "standard" ? undefined : exposure;
     this.onExposure = options.onExposure;
+    // Before the key is looked for: a client that must use the relay should say so, not ask for a key.
+    const sender = options.relay ? options.relay.fetch : options.fetch;
+    requirePath(pathOption(options.path), sender, Boolean(options.relay));
     if (options.relay) {
       this.apiKey = null;
-      this.fetcher = options.relay.fetch;
+      this.fetcher = sender as FetchLike;
     } else {
       const key = options.apiKey ?? env("ZKNIGHT_API_KEY");
       if (!key) throw new ZKnightError("No API key. Pass apiKey, set ZKNIGHT_API_KEY, or send requests through the relay.");
       const parsed = parseKey(key);
       if (!parsed.ok) throw new InvalidKeyFormatError(parsed.reason);
       this.apiKey = parsed.key;
-      const fetcher = options.fetch;
-      this.fetcher = fetcher ?? ((input, init) => fetch(input, init));
+      this.fetcher = sender ?? ((input, init) => fetch(input, init));
     }
   }
 
@@ -276,6 +289,8 @@ export class ZKnight {
 
   /** Sends one request, retrying what a retry can fix. Resolves with a successful response; throws an APIError otherwise. */
   private async send(method: "GET" | "POST", path: string, body: unknown, options: RequestOptions) {
+    // First, since checking the exposure below sends a request of its own.
+    requirePath(pathOption(options.path), this.fetcher, this.apiKey === null);
     const maxRetries = options.maxRetries ?? this.maxRetries;
     const timeout = options.timeout ?? this.timeout;
     const headers: Record<string, string> = { accept: "application/json", ...this.defaultHeaders, ...options.headers };

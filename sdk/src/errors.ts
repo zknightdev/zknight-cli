@@ -38,6 +38,19 @@ export class ExposureUnavailableError extends ZKnightError {
   }
 }
 
+/**
+ * The path a request requires is not the one this client uses. Thrown when the client is created or before a request is
+ * sent, so `sent` is always false: neither the prompt nor the API key left this machine.
+ */
+export class PathUnavailableError extends ZKnightError {
+  override name = "PathUnavailableError";
+  readonly code = "path_unavailable";
+  readonly sent = false;
+  constructor(message: string, /** The path that was required. */ readonly path: "relay") {
+    super(message);
+  }
+}
+
 export type ErrorBody = { message?: string; type?: string; code?: string; param?: string | null };
 
 /** The gateway answered with an error. Subclasses name the common statuses. */

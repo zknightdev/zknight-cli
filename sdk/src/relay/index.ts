@@ -1,5 +1,6 @@
 import { InvalidKeyFormatError } from "../errors.js";
 import { parseKey } from "../key.js";
+import { markSealed } from "../path.js";
 import type { Fields } from "../protocol/bhttp.js";
 import { nanosFromUsd, unitsFromUsd } from "./amounts.js";
 import { FORWARDED_HEADERS, RETURNED_HEADERS } from "./headers.js";
@@ -103,7 +104,7 @@ export function relay(options: RelayOptions = {}): Relay {
   });
   let leftovers = false;
 
-  const sealedFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+  const sealedFetch = markSealed(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const request = new Request(input, init);
     const url = new URL(request.url);
     if (!url.pathname.startsWith("/v1/")) throw new TypeError(`The relay carries ZKnight API v1 requests only, not ${url.pathname}.`);
@@ -131,7 +132,7 @@ export function relay(options: RelayOptions = {}): Relay {
     const empty = inner.status === 204 || inner.status === 205 || inner.status === 304;
     if (empty) await inner.body.cancel();
     return new Response(empty ? null : inner.body, { status: inner.status, headers: out });
-  };
+  });
 
   const wallet: RelayWallet = {
     async balance() {
