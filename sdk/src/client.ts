@@ -1,4 +1,5 @@
-import { APIConnectionError, APIError, APITimeoutError, APIUserAbortError, InvalidKeyFormatError, ZKnightError } from "./errors.js";
+import { APIConnectionError, APIError, APITimeoutError, APIUserAbortError, ExposureUnavailableError, InvalidKeyFormatError, ZKnightError } from "./errors.js";
+import { EXPOSURE_HEADER, ExposureCheck, SERVED_EXPOSURE_HEADER, confirmExposure, exposureOption, modelPath, servedExposure, type Exposure, type ServedExposure } from "./exposure.js";
 import { parseKey } from "./key.js";
 import { Redactor, type PreparedRequest, type RedactOptions } from "./redact/index.js";
 import { Stream } from "./streaming.js";
@@ -39,6 +40,14 @@ export type ClientOptions = {
    * `true` finds every kind by pattern; pass options to choose kinds or list words. See `zknight-sdk/redact`.
    */
   redact?: boolean | RedactOptions;
+  /**
+   * `"zero-retention"`: send requests only to providers that declare they do not routinely keep prompts or responses.
+   * A model that does not offer it is refused with `ExposureUnavailableError` before the request is sent, and so is an
+   * answer that does not confirm it. Checking needs the `models:read` scope on the key. Default: `"standard"`.
+   */
+  exposure?: Exposure;
+  /** Called with the level an answer reports in `X-ZKnight-Exposure`, when it reports one. */
+  onExposure?: (served: ServedExposure, context: { path: string }) => void;
 };
 
 export type RequestOptions = {
@@ -50,6 +59,8 @@ export type RequestOptions = {
   headers?: Record<string, string>;
   /** Redaction for this request: `false` turns it off, `true` uses the client's setting or the defaults, and options change the fields they name in the client's setting. */
   redact?: boolean | RedactOptions;
+  /** The exposure this request accepts, in place of the client's setting. It wins over a `ZKnight-Exposure` header in `headers`. */
+  exposure?: Exposure;
 };
 
 const redaction = (options: RedactOptions) => ({ redactor: new Redactor(options), options });
@@ -136,6 +147,9 @@ export class ZKnight {
   private readonly defaultHeaders: Record<string, string>;
   private readonly redaction: { redactor: Redactor; options: RedactOptions } | null;
   private defaultRedaction: { redactor: Redactor; options: RedactOptions } | null = null;
+  private readonly exposure: Exposure | undefined;
+  private readonly onExposure: ClientOptions["onExposure"];
+  private readonly exposures = new ExposureCheck();
 
   constructor(options: ClientOptions = {}) {
     this.baseURL = validBaseUrl(options.baseURL ?? env("ZKNIGHT_BASE_URL") ?? DEFAULT_BASE_URL);
@@ -143,6 +157,10 @@ export class ZKnight {
     this.timeout = options.timeout ?? 600_000;
     this.defaultHeaders = options.defaultHeaders ?? {};
     this.redaction = options.redact ? redaction(options.redact === true ? {} : options.redact) : null;
+    const exposure = exposureOption(options.exposure);
+    // "standard" is what a request gets anyway, so on the client it does not undo a header that asks for more.
+    this.exposure = exposure === "standard" ? undefined : exposure;
+    this.onExposure = options.onExposure;
     if (options.relay) {
       this.apiKey = null;
       this.fetcher = options.relay.fetch;
@@ -162,7 +180,7 @@ export class ZKnight {
     list: (options?: RequestOptions): ListPromise<Model, ModelList> => new ListPromise(() => this.json<ModelList>("GET", "/models", undefined, options)),
     /** One model by its ID, such as `anthropic/claude-fable-5.2`. */
     retrieve: (id: string, options?: RequestOptions): Promise<Model> =>
-      this.json<Model>("GET", `/models/${id.split("/").map(encodeURIComponent).join("/")}`, undefined, options),
+      this.json<Model>("GET", modelPath(id), undefined, options),
   };
 
   readonly chat = {
@@ -267,6 +285,20 @@ export class ZKnight {
       headers["idempotency-key"] = options.idempotencyKey ?? `sdk_${crypto.randomUUID()}`;
     }
     const encoded = body === undefined ? undefined : JSON.stringify(body);
+    const exposure = method === "POST" ? exposureOption(options.exposure) ?? this.exposure : undefined;
+    if (exposure) {
+      // The option decides, so a header set by hand cannot weaken it or be sent next to it.
+      for (const name of Object.keys(headers)) if (name.toLowerCase() === EXPOSURE_HEADER) delete headers[name];
+      if (exposure !== "standard") {
+        const model = (body as { model?: unknown } | undefined)?.model;
+        await this.exposures.require(exposure, model, id => this.models.retrieve(id, { signal: options.signal, timeout, maxRetries }).catch((error: unknown) => {
+          // The gateway's message is about the lookup, which the caller did not ask for.
+          if (!(error instanceof APIError) || error.code !== "insufficient_scope") throw error;
+          throw new ExposureUnavailableError(`Checking ${exposure} needs an API key with the models:read scope. The request was not sent.`, { model: id, sent: false });
+        }));
+        headers[EXPOSURE_HEADER] = exposure;
+      }
+    }
 
     for (let attempt = 0; ; attempt++) {
       if (options.signal?.aborted) throw new APIUserAbortError();
@@ -293,7 +325,19 @@ export class ZKnight {
         }
         throw failure;
       }
-      if (response.ok) return { response, controller, timedOut, done };
+      if (response.ok) {
+        const served = response.headers.get(SERVED_EXPOSURE_HEADER);
+        try {
+          if (exposure) confirmExposure(exposure, served);
+          const level = servedExposure(served);
+          if (level) this.onExposure?.(level, { path });
+        } catch (error) {
+          await response.body?.cancel().catch(() => {});
+          done();
+          throw error;
+        }
+        return { response, controller, timedOut, done };
+      }
 
       const text = await response.text().catch(() => "");
       done();

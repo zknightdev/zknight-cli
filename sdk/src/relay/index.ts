@@ -2,6 +2,7 @@ import { InvalidKeyFormatError } from "../errors.js";
 import { parseKey } from "../key.js";
 import type { Fields } from "../protocol/bhttp.js";
 import { nanosFromUsd, unitsFromUsd } from "./amounts.js";
+import { FORWARDED_HEADERS, RETURNED_HEADERS } from "./headers.js";
 import { NoTokensError, Payments, pendingValue, walletValue, type Settlement } from "./payments.js";
 import { Pricing } from "./pricing.js";
 import { Sender, type Pay } from "./sender.js";
@@ -75,10 +76,6 @@ export type Relay = {
   readonly sender: Sender;
 };
 
-/** Request headers passed on to the gateway. Others are left out: fewer headers, fewer ways to tell clients apart. */
-const FORWARDED = ["content-type", "accept", "anthropic-version", "anthropic-beta", "idempotency-key"];
-const RETURNED = ["content-type", "cache-control", "retry-after", "x-request-id", "x-zknight-output-cap"];
-
 const env = (name: string): string | undefined => process.env[name];
 
 function checkedKey(key: string): string {
@@ -115,7 +112,7 @@ export function relay(options: RelayOptions = {}): Relay {
       sender.settleLeftovers();
     }
     const headers: Fields = [];
-    for (const name of FORWARDED) {
+    for (const name of FORWARDED_HEADERS) {
       const value = request.headers.get(name);
       if (value !== null) headers.push([name, value]);
     }
@@ -130,7 +127,7 @@ export function relay(options: RelayOptions = {}): Relay {
       return new Response(JSON.stringify(refusal), { status: 402, headers: { "content-type": "application/json" } });
     }
     const out = new Headers();
-    for (const [name, value] of inner.headers) if (RETURNED.includes(name)) out.append(name, value);
+    for (const [name, value] of inner.headers) if (RETURNED_HEADERS.includes(name)) out.append(name, value);
     const empty = inner.status === 204 || inner.status === 205 || inner.status === 304;
     if (empty) await inner.body.cancel();
     return new Response(empty ? null : inner.body, { status: inner.status, headers: out });
@@ -155,6 +152,7 @@ export function relay(options: RelayOptions = {}): Relay {
 }
 
 export { nanosFromUsd, unitsFromUsd } from "./amounts.js";
+export { FORWARDED_HEADERS, RETURNED_HEADERS } from "./headers.js";
 export {
   GatewayRefusal, NoTokensError, Payments, pendingValue, pickTokens, refusalOf, walletValue, type Payment, type Settlement, type Wallet,
 } from "./payments.js";

@@ -64,11 +64,23 @@ export async function fakeGateway() {
     inner: [] as BinaryRequest[],
     /** Replaces the streamed answer to paid requests when set. */
     sse: null as string | null,
+    /** false: a gateway without exposure levels, which ignores the request header and lists nothing. */
+    exposure: true,
   };
+
+  const zeroRetention = [{ level: "zero-retention", basis: "declared" }];
+  const models = () => [
+    { id: "anthropic/claude-test", type: "chat", max_output_tokens: 64000, pricing: { input: 3, output: 15, cache_write: 3.75 }, ...(state.exposure ? { exposure: [] } : {}) },
+    { id: "openai/gpt-oss-120b", type: "chat", max_output_tokens: 32768, pricing: { input: 0.04, output: 0.2 }, ...(state.exposure ? { exposure: zeroRetention } : {}) },
+  ];
+
+  /** The exposure header of an answer, as the gateway sends it when a request states a level. */
+  const served = (header: (name: string) => string | null, basis = "declared"): Fields =>
+    state.exposure && header("zknight-exposure") === "zero-retention" ? [["x-zknight-exposure", `zero-retention; basis=${basis}`]] : [];
 
   function paidRequest(inner: BinaryRequest, header: (name: string) => string | null): Answer {
     const sse = state.sse ?? (inner.path.startsWith("/v1/messages") ? messagesSse : chatSse);
-    const streamed: Answer = { status: 200, headers: [["content-type", "text/event-stream"]], body: utf8(sse) };
+    const streamed: Answer = { status: 200, headers: [["content-type", "text/event-stream"], ...served(header)], body: utf8(sse) };
     if (header("authorization") === `Bearer ${API_KEY}`) return streamed;
     const raw = header("zknight-tokens");
     if (!raw) return json(401, { error: { code: "invalid_api_key", message: "No key." } });
@@ -102,14 +114,13 @@ export async function fakeGateway() {
     const path = inner.path.split("?")[0];
     const body = () => JSON.parse(new TextDecoder().decode(inner.body)) as Record<string, unknown>;
     if (inner.method === "GET" && path === "/v1/models") {
-      return json(200, {
-        object: "list",
-        data: [
-          { id: "anthropic/claude-test", type: "chat", max_output_tokens: 64000, pricing: { input: 3, output: 15, cache_write: 3.75 } },
-          { id: "openai/gpt-oss-120b", type: "chat", max_output_tokens: 32768, pricing: { input: 0.04, output: 0.2 } },
-        ],
-      });
+      return json(200, { object: "list", data: models() });
     }
+    if (inner.method === "GET" && path?.startsWith("/v1/models/")) {
+      const model = models().find(entry => entry.id === path.slice("/v1/models/".length));
+      return model ? json(200, model) : json(404, { error: { code: "model_not_found", message: "No such model." } });
+    }
+    if (inner.method === "POST" && path === "/v1/messages/count_tokens") return json(200, { input_tokens: 12 }, served(header, "local"));
     if (inner.method === "POST" && path === "/v1/tokens") {
       if (header("authorization") !== `Bearer ${API_KEY}`) return json(401, { error: { code: "invalid_api_key", message: "No key." } });
       const idempotency = header("idempotency-key") ?? "";

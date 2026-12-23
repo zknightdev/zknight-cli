@@ -1,6 +1,6 @@
 # zknight-sdk
 
-A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `zknight-sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key. Redaction, off by default, replaces secrets, personal details, card numbers, IBANs and words you list with placeholders on your machine before a request is sent.
+A typed TypeScript client for the ZKnight API v1: Chat Completions, Responses and Embeddings in the OpenAI format, Messages in the Anthropic format, and the model list. An optional second entry point, `zknight-sdk/relay`, sends the same requests sealed with Oblivious HTTP through a relay run apart from the gateway, paid with blind-signature credit tokens instead of an API key. Redaction, off by default, replaces secrets, personal details, card numbers, IBANs and words you list with placeholders on your machine before a request is sent. The `exposure` option limits requests to providers that declare zero retention.
 
 Node.js 20.11 or later. The main entry point has no Node.js imports and needs only `fetch` and Web Crypto; the relay entry point needs Node.js.
 
@@ -46,7 +46,7 @@ for await (const event of stream) {
 | `client.messages.countTokens(params)` | `POST /v1/messages/count_tokens` |
 | `client.embeddings.create(params)` | `POST /v1/embeddings` |
 
-Every method takes a second argument with `signal`, `timeout`, `maxRetries`, `idempotencyKey`, `headers` and `redact`.
+Every method takes a second argument with `signal`, `timeout`, `maxRetries`, `idempotencyKey`, `headers`, `redact` and `exposure`.
 
 ## Redact before sending
 
@@ -93,6 +93,38 @@ const { body, answers, redacted } = redactor.prepare(params, "/v1/messages");
 
 The `zknight` CLI's proxy uses this redaction for every request, with `--redact-terms <file>` for the list.
 
+## Zero retention
+
+```ts
+const client = new ZKnight({
+  exposure: "zero-retention",
+  onExposure: (served, { path }) => console.log(path, served.level, served.basis), // zero-retention declared
+});
+
+const reply = await client.chat.completions.create({
+  model: "z-ai/glm-4.7",
+  messages: [{ role: "user", content: "Is this auth bypass exploitable?" }],
+});
+```
+
+Requests then go only to providers that declare they do not routinely keep prompts or responses, or they are refused. Set `exposure` on the client for every request, or in a method's second argument for one: `{ exposure: "standard" }` sends one request as usual.
+
+- **Before the request is sent,** the client looks the model up with `GET /v1/models/{id}` and remembers for five minutes that it offers the level. A model that does not is refused with `ExposureUnavailableError`, whose `sent` is `false`: the prompt did not leave your machine. With an API key, the lookup needs the `models:read` scope.
+- **The gateway checks again.** Its refusal is a `BadRequestError` with the same `code`, `exposure_unavailable`.
+- **The answer has to confirm it.** The gateway names the level it applied in `X-ZKnight-Exposure`. An answer without it is thrown away as `ExposureUnavailableError` with `sent: true`. `onExposure` is called with the level each answer reports.
+
+It works the same through the relay. To send the header yourself, put `"ZKnight-Exposure": "zero-retention"` in `headers`: it reaches the gateway, directly or through the relay, without the two checks above. Versions before 0.3.0 dropped it on the relay path without an error. When both are set, the option decides, except that `exposure: "standard"` on the client leaves a header that asks for more as it is.
+
+List the models that offer it:
+
+```ts
+for await (const model of client.models.list()) {
+  if (model.exposure?.some(offer => offer.level === "zero-retention")) console.log(model.id);
+}
+```
+
+Zero retention rests on what providers declare. ZKnight cannot audit their servers, providers can make exceptions for legal or safety reasons, and the provider still reads the prompt to answer it. More: https://docs.zknight.run/privacy/zero-retention
+
 ## Keys
 
 A key is `zkn_` followed by 49 letters and digits; the last 6 are a checksum. The client checks it when it is created and throws `InvalidKeyFormatError` for a mistyped or truncated key, before anything is sent.
@@ -103,6 +135,7 @@ Errors from the API are thrown as `APIError` subclasses with the gateway's stabl
 
 | Class | Status | Retried |
 | --- | --- | --- |
+| `ExposureUnavailableError` (not an `APIError`) | refused on your machine, or an answer that does not confirm the level | no |
 | `BadRequestError` | 400 | no |
 | `AuthenticationError` | 401 | no |
 | `PaymentRequiredError` | 402: credit, a monthly limit, or token value | no |

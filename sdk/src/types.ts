@@ -33,6 +33,8 @@ export type Model = {
   pricing?: ModelPricing;
   capabilities?: ModelCapability[];
   reasoning_efforts?: string[];
+  /** Exposure levels the model offers besides `standard`, such as `{ level: "zero-retention", basis: "declared" }`. */
+  exposure?: { level: string; basis: string }[];
 };
 
 export type ModelList = { object: "list"; data: Model[] };

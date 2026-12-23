@@ -1,7 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { NoTokensError, Sender, readText, type InnerResponse, type Payments, type Pricing, type Transport } from "zknight-sdk/relay";
+import {
+  EXPOSURE_HEADER, ExposureCheck, ExposureUnavailableError, SERVED_EXPOSURE_HEADER, confirmExposure, modelPath, parseExposure, servedExposure, type Exposure,
+} from "zknight-sdk";
+import {
+  FORWARDED_HEADERS, NoTokensError, RETURNED_HEADERS, Sender, readText, type InnerResponse, type Payments, type Pricing, type Transport,
+} from "zknight-sdk/relay";
 import type { Fields } from "zknight-sdk/protocol/bhttp";
 import { describeCounts, type Answers } from "zknight-sdk/redact";
 import type { Scrubber } from "./scrub.js";
@@ -28,6 +33,8 @@ export type ProxyOptions = {
   maxNanos: bigint;
   /** Takes this machine's details out of requests and puts them back in answers. None: requests go as they are. */
   scrub?: Scrubber;
+  /** The exposure every request states. A tool can ask for more with `ZKnight-Exposure`, never for less. */
+  exposure?: Exposure;
   log?: (line: string) => void;
 };
 
@@ -35,9 +42,6 @@ export type RunningProxy = { url: string; port: number; close(): Promise<void>; 
 
 const MAX_BODY = 4_500_000;
 const PAID = new Set(["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/embeddings"]);
-/** Request headers passed on. The sender adds the payment, or the key in key mode. */
-const FORWARDED = ["content-type", "accept", "anthropic-version", "anthropic-beta", "idempotency-key"];
-const RETURNED = ["content-type", "cache-control", "retry-after", "x-request-id", "x-zknight-output-cap"];
 
 type Kind = "paid" | "free";
 type Dialect = "openai" | "anthropic";
@@ -49,15 +53,30 @@ function kindOf(method: string, pathname: string): Kind | null {
   return null;
 }
 
-function fail(res: ServerResponse, dialect: Dialect, status: number, message: string) {
+/** The gateway refused to describe a model, such as one that does not exist. */
+class LookupRefused extends Error {
+  constructor(readonly status: number, message: string, readonly code: string | undefined) {
+    super(message);
+  }
+}
+
+function modelOf(body: Uint8Array): unknown {
+  try {
+    return (JSON.parse(new TextDecoder().decode(body)) as { model?: unknown } | null)?.model;
+  } catch {
+    return undefined;
+  }
+}
+
+function fail(res: ServerResponse, dialect: Dialect, status: number, message: string, code?: string) {
   if (res.headersSent) {
     res.destroy();
     return;
   }
   const anthropicType = status === 401 ? "authentication_error" : status === 404 ? "not_found_error" : status === 429 ? "rate_limit_error" : status >= 500 ? "api_error" : "invalid_request_error";
   const body = dialect === "anthropic"
-    ? { type: "error", error: { type: anthropicType, message } }
-    : { error: { message, type: status === 401 ? "authentication_error" : status >= 500 ? "api_error" : "invalid_request_error", param: null, code: "proxy_error" } };
+    ? { type: "error", error: { type: anthropicType, message, ...(code ? { code } : {}) } }
+    : { error: { message, type: status === 401 ? "authentication_error" : status >= 500 ? "api_error" : "invalid_request_error", param: null, code: code ?? "proxy_error" } };
   res.writeHead(status, { "content-type": "application/json" });
   res.end(JSON.stringify(body));
 }
@@ -100,7 +119,7 @@ const drained = (res: ServerResponse) =>
 
 async function relayAnswer(res: ServerResponse, inner: InnerResponse, scrub?: Answers) {
   const headers: Record<string, string> = {};
-  for (const [name, value] of inner.headers) if (RETURNED.includes(name)) headers[name] = value;
+  for (const [name, value] of inner.headers) if (RETURNED_HEADERS.includes(name)) headers[name] = value;
   const type = inner.header("content-type") ?? "";
   if (scrub && type.startsWith("application/json")) {
     const text = scrub.answer(await readText(inner));
@@ -140,6 +159,22 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
     log,
   });
 
+  const exposures = new ExposureCheck();
+
+  /** One model from the public list, sealed like any request and with no key or tokens in it. */
+  async function lookup(id: string, signal: AbortSignal): Promise<unknown> {
+    const answer = await options.transport.send({ method: "GET", path: `/v1${modelPath(id)}`, headers: [["accept", "application/json"]] }, signal);
+    const text = await readText(answer);
+    let body: { error?: { message?: string; code?: string } } | null = null;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // Handled below: an answer that is not JSON describes no model.
+    }
+    if (answer.status !== 200 || !body) throw new LookupRefused(answer.status === 200 ? 502 : answer.status, body?.error?.message ?? `The gateway answered HTTP ${answer.status}.`, body?.error?.code);
+    return body;
+  }
+
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const method = req.method ?? "GET";
@@ -157,9 +192,19 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
     const answers = prepared ? prepared.answers : undefined;
     const redacted = prepared?.redacted.length ? ` (redacted ${describeCounts(prepared.redacted)})` : "";
 
+    const label = `${method} ${url.pathname}`;
+    let exposure: Exposure = "standard";
+    if (method === "POST") {
+      const stated = req.headers[EXPOSURE_HEADER];
+      const asked = stated === undefined ? "standard" : parseExposure(stated);
+      // Refused here and not passed on: the prompt should not travel under a level nobody can apply.
+      if (!asked) return fail(res, dialect, 400, "ZKnight-Exposure must be one of: standard, zero-retention.", "invalid_request");
+      exposure = asked === "standard" ? options.exposure ?? "standard" : asked;
+    }
+
     const headers: Fields = [];
-    for (const name of FORWARDED) {
-      const value = req.headers[name];
+    for (const name of FORWARDED_HEADERS) {
+      const value = name === EXPOSURE_HEADER ? (exposure === "standard" ? undefined : exposure) : req.headers[name];
       if (typeof value === "string") headers.push([name, value]);
     }
     if (options.pay === "key" && !options.apiKey) return fail(res, dialect, 401, "Key mode needs an API key: run `zknight login`.");
@@ -168,15 +213,28 @@ export async function startProxy(options: ProxyOptions): Promise<RunningProxy> {
     res.on("close", () => {
       if (!res.writableFinished) controller.abort();
     });
-    const label = `${method} ${url.pathname}`;
     try {
+      await exposures.require(exposure, exposure === "standard" ? undefined : modelOf(body), id => lookup(id, controller.signal));
       const inner = await sender.send({ method, path: url.pathname + url.search, headers, body: method === "GET" ? undefined : body }, controller.signal);
-      log(`${label} -> ${inner.status}${redacted}`);
+      const stated = inner.header(SERVED_EXPOSURE_HEADER);
+      if (inner.status < 300) {
+        try {
+          confirmExposure(exposure, stated);
+        } catch (error) {
+          await inner.body.cancel();
+          throw error;
+        }
+      }
+      const served = servedExposure(stated);
+      log(`${label} -> ${inner.status}${served ? `, ${served.level}${served.basis ? ` (${served.basis})` : ""}` : ""}${redacted}`);
       await relayAnswer(res, inner, answers);
     } catch (error) {
       if (controller.signal.aborted) return;
       if (error instanceof NoTokensError) return fail(res, dialect, 402, error.message);
       log(`${label}: ${error instanceof Error ? error.message : "failed"}`);
+      // 400 also when the answer was withheld: tools retry a 5xx, which would send and pay for the prompt again.
+      if (error instanceof ExposureUnavailableError) return fail(res, dialect, 400, error.message, error.code);
+      if (error instanceof LookupRefused) return fail(res, dialect, error.status, error.message, error.code);
       return fail(res, dialect, 502, error instanceof Error ? error.message : "The proxy could not reach the gateway.");
     }
   }

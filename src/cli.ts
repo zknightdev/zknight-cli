@@ -3,12 +3,14 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
+import { offersExposure, parseExposure, type Exposure } from "zknight-sdk";
 import { parseDirectory, valueNanos } from "zknight-sdk/protocol/tokens";
 import {
   Payments, Pricing, Transport, nanosFromUsd, pendingValue, readJsonBody, readPins, sha256Hex, unitsFromUsd, walletValue, writePins,
 } from "zknight-sdk/relay";
 import { listKeys, loginWithDevice, loginWithKey, logout, revokeKey, rotateKey, whoami, type Io } from "./account.js";
 import { API_ORIGIN, apiKey, loadConfig, proxySecret, relayUrl, saveConfig } from "./config.js";
+import { envLines, exampleFrom, type Listed } from "./env.js";
 import { startProxy } from "./proxy.js";
 import { Scrubber, parseTerms } from "./scrub.js";
 import { files, home } from "./store.js";
@@ -29,16 +31,20 @@ Usage
   zknight relay [url]               show or set the relay
   zknight tokens buy --usd <n>      buy credit tokens with the API key's organization credits
   zknight tokens balance            collect pending change and show what the wallet holds
-  zknight models                    list models and prices, through the relay
+  zknight models [--exposure zero-retention]
+                                    list models and prices, through the relay; with --exposure,
+                                    only the models that offer that level
   zknight proxy [--port 8787] [--pay tokens|key] [--max-usd 5] [--no-scrub] [--no-redact]
-                [--redact-terms <file>]
+                [--redact-terms <file>] [--exposure zero-retention]
                                     serve the OpenAI and Anthropic APIs on 127.0.0.1;
                                     takes your home folder, host name, secrets, email
                                     addresses, IP addresses, card numbers, IBANs and the
-                                    words in the terms file out of requests
+                                    words in the terms file out of requests; with --exposure
+                                    zero-retention, every request goes only to providers that
+                                    declare zero retention, or is refused before it is sent
   zknight scrub [--no-redact] [--redact-terms <file>]
                                     read a request body (JSON) on stdin and print what the proxy sends
-  zknight env claude|opencode [--port 8787]
+  zknight env claude|opencode [--port 8787] [--exposure zero-retention]
                                     print the settings that point a tool at the proxy
   zknight verify [--accept-keys] [--no-direct]
                                     check the relay, the gateway's keys and the wallet
@@ -167,54 +173,32 @@ async function balance(json: boolean, relayFlag?: string) {
   if (wallet.payments.length) out(`Waiting for change: ${wallet.payments.length} request(s), ${usd(pendingValue(wallet))} brought`);
 }
 
-async function models(relayFlag?: string) {
-  const { transport } = await services(relayFlag);
+/** The --exposure flag. A level this version does not know is an error, never ignored. */
+function exposureFlag(value: string | undefined): Exposure {
+  if (value === undefined) return "standard";
+  const level = parseExposure(value);
+  if (!level) throw new Error("--exposure takes standard or zero-retention.");
+  return level;
+}
+
+/** The public model list, through the relay: all of it, or the models that offer a level. */
+async function listModels(transport: Transport, exposure: Exposure): Promise<Listed[]> {
   const response = await transport.send({ method: "GET", path: "/v1/models", headers: [["accept", "application/json"]] });
   const body = await readJsonBody(response);
   if (response.status !== 200) throw new Error(`The gateway answered HTTP ${response.status}.`);
-  for (const model of (body.data as { id: string; type?: string; pricing?: { input?: number; output?: number } }[]) ?? []) {
+  const all = (body.data as Listed[]) ?? [];
+  const offering = all.filter(model => offersExposure(model, exposure));
+  if (exposure !== "standard" && !offering.length) throw new Error(`No model offers ${exposure} through this gateway now.`);
+  return offering;
+}
+
+async function models(flags: { relay?: string; exposure?: string }) {
+  const exposure = exposureFlag(flags.exposure);
+  const { transport } = await services(flags.relay);
+  for (const model of await listModels(transport, exposure)) {
     const price = model.pricing ? `$${model.pricing.input ?? 0} in / $${model.pricing.output ?? 0} out per 1M tokens` : "";
     out(`${model.id.padEnd(48)} ${(model.type ?? "").padEnd(10)} ${price}`);
   }
-}
-
-function envLines(tool: string, port: number, secret: string): string[] {
-  const base = `http://127.0.0.1:${port}`;
-  if (tool === "claude") {
-    return [
-      `export ANTHROPIC_BASE_URL=${base}`,
-      `export ANTHROPIC_AUTH_TOKEN=${secret}`,
-      "# Pick models the gateway serves (see `zknight models`), for example:",
-      "export ANTHROPIC_MODEL=anthropic/claude-fable-5.2",
-      "export ANTHROPIC_DEFAULT_HAIKU_MODEL=anthropic/claude-haiku-4.5",
-      "# A smaller output cap means fewer tokens set aside per request; the change comes back either way.",
-      "export CLAUDE_CODE_MAX_OUTPUT_TOKENS=8192",
-    ];
-  }
-  if (tool === "opencode") {
-    const config = {
-      $schema: "https://opencode.ai/config.json",
-      providers: {
-        "zknight-relay": {
-          name: "ZKnight through the relay",
-          env: ["ZKNIGHT_PROXY_SECRET"],
-          package: "@opencode/ai/providers/openai-compatible",
-          settings: { baseURL: `${base}/v1` },
-          models: {
-            "claude-fable-5.2": { name: "Claude Fable 5.2", modelID: "anthropic/claude-fable-5.2", limit: { context: 200000, output: 8192 } },
-          },
-        },
-      },
-      model: "zknight-relay/claude-fable-5.2",
-    };
-    return [
-      "# 1. In the shell you start OpenCode from:",
-      `export ZKNIGHT_PROXY_SECRET=${secret}`,
-      "# 2. Merge this into opencode.json. Add models from `zknight models` the same way.",
-      JSON.stringify(config, null, 2),
-    ];
-  }
-  throw new Error("Choose claude or opencode.");
 }
 
 function scrubLines(scrub: Scrubber): string[] {
@@ -268,7 +252,7 @@ async function scrubStdin(flags: ScrubFlags) {
   }
 }
 
-async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string; "no-scrub"?: boolean } & ScrubFlags) {
+async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; relay?: string; "no-scrub"?: boolean; exposure?: string } & ScrubFlags) {
   if (flags["no-scrub"] && flags["redact-terms"]) throw new Error("--redact-terms needs the scrub on: leave out --no-scrub.");
   const scrub = flags["no-scrub"] ? undefined : scrubFor(flags);
   const port = Number(flags.port ?? 8787);
@@ -276,6 +260,7 @@ async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; r
   const pay = (flags.pay ?? "tokens") as "tokens" | "key";
   if (pay !== "tokens" && pay !== "key") throw new Error("--pay takes tokens or key.");
   const maxNanos = nanosFromUsd(flags["max-usd"] ?? "5");
+  const exposure = exposureFlag(flags.exposure);
   const { config, transport, payments, pricing } = await services(flags.relay);
   const secret = await proxySecret();
   const key = pay === "key" ? apiKey(config) : undefined;
@@ -284,19 +269,24 @@ async function proxy(flags: { port?: string; pay?: string; "max-usd"?: string; r
     const wallet = await payments.wallet();
     if (!wallet.tokens.length && !wallet.payments.length) note("The wallet is empty: buy tokens with `zknight tokens buy --usd 5` before sending requests.");
   }
+  const offering = exposure === "standard" ? null : await listModels(transport, exposure);
   const running = await startProxy({
-    port, secret, transport, payments, pricing, pay, apiKey: key, maxNanos, scrub,
+    port, secret, transport, payments, pricing, pay, apiKey: key, maxNanos, scrub, exposure,
     log: line => note(`${new Date().toISOString().slice(11, 19)} ${line}`),
   });
   out(`ZKnight proxy on ${running.url}`);
   out(`Relay ${transport.relayUrl}; paying with ${pay === "tokens" ? "credit tokens (no API key in requests)" : "the API key, inside sealed requests"}.`);
   if (scrub) for (const line of scrubLines(scrub)) out(line);
   else out("Scrubbing is off (--no-scrub): requests go as your tools write them.");
+  if (offering) {
+    out(`Zero retention is on for every request: only providers that declare it, or the request is refused before it is sent. ${offering.length} models offer it (\`zknight models --exposure ${exposure}\`).`);
+  }
+  const flag = offering ? ` --exposure ${exposure}` : "";
   out("");
   out("Claude Code:");
-  for (const line of envLines("claude", running.port, secret)) out(`  ${line}`);
+  for (const line of envLines("claude", running.port, secret, offering ? { example: exampleFrom(offering), exposure } : {})) out(`  ${line}`);
   out("");
-  out("OpenCode: run `zknight env opencode` for the provider block.");
+  out(`OpenCode: run \`zknight env opencode${flag}\` for the provider block.`);
   const stop = async () => {
     note("Stopping: collecting change for requests still open...");
     await running.close();
@@ -384,6 +374,7 @@ async function main(argv: string[]) {
       "no-scrub": { type: "boolean" },
       "no-redact": { type: "boolean" },
       "redact-terms": { type: "string" },
+      exposure: { type: "string" },
       help: { type: "boolean", short: "h" },
       version: { type: "boolean", short: "v" },
     },
@@ -418,14 +409,16 @@ async function main(argv: string[]) {
       if (sub === "balance") return balance(Boolean(values.json), values.relay);
       throw new Error("Use `zknight tokens buy --usd <n>` or `zknight tokens balance`.");
     case "models":
-      return models(values.relay);
+      return models(values);
     case "proxy":
       return proxy(values);
     case "scrub":
       return scrubStdin(values);
     case "env": {
       const port = Number(values.port ?? 8787);
-      for (const line of envLines(sub ?? "", port, await proxySecret())) out(line);
+      const exposure = exposureFlag(values.exposure);
+      const example = exposure === "standard" ? undefined : exampleFrom(await listModels((await services(values.relay)).transport, exposure));
+      for (const line of envLines(sub ?? "", port, await proxySecret(), { example, exposure })) out(line);
       return;
     }
     case "verify":

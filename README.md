@@ -111,6 +111,29 @@ Finding is by pattern. A secret in a form it does not know, such as a password i
 
 Nothing else is changed. The proxy finds no names by itself, only the words you list. Street addresses, phone numbers, ID numbers, bank account numbers in other formats, IPv6 addresses, numbers sent as JSON numbers rather than text, your username outside paths (in `ls -l` output), file contents other than what the redaction finds, and how you write still reach the gateway and the model provider. Rewriting a prompt does not reliably hide who wrote it, so the proxy does not try. A file that already contains `/Users/user/...` comes back with your home folder in its place.
 
+## Zero retention
+
+```bash
+zknight proxy --exposure zero-retention
+```
+
+Every request then goes only to providers that declare they do not routinely keep prompts or responses, or it is refused. The proxy states this to the gateway with the header `ZKnight-Exposure: zero-retention`, and checks it on both sides of the request:
+
+1. Before a prompt leaves your machine, the proxy looks the model up in the gateway's public list, through the relay and with no key or tokens. A model that does not offer zero retention is refused here with `400` and the code `exposure_unavailable`.
+2. The gateway checks again and has the last word.
+3. The answer has to carry `X-ZKnight-Exposure`, which the proxy passes on to your tool. An answer without it is not passed on: you get a `400` with the same code that says the request had already been sent.
+
+The proxy's log shows the level of each answer, such as `POST /v1/messages -> 200, zero-retention (declared)`. Not every model offers it, and no Claude model did when this version was written. List the ones that do, and point your tool at one:
+
+```bash
+zknight models --exposure zero-retention
+eval "$(zknight env claude --exposure zero-retention)"    # a model that offers it, and the header on every request
+```
+
+Without the flag on the proxy, a tool can ask for it itself by sending `ZKnight-Exposure: zero-retention`, for one request or all of them; the proxy checks and forwards it the same way. The settings from `zknight env --exposure zero-retention` make Claude Code and OpenCode send it. With the flag, a tool cannot ask for less. Versions before 0.6.0 dropped the header without an error.
+
+Zero retention rests on what providers declare. ZKnight cannot audit their servers, providers can make exceptions for legal or safety reasons, and the provider still reads the prompt to answer it. More: https://docs.zknight.run/privacy/zero-retention
+
 ## How a request is paid
 
 1. `tokens buy` makes random token inputs, blinds them, and asks the gateway to sign them. The gateway charges your organization and signs without seeing the inputs.

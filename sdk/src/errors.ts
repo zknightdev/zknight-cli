@@ -20,6 +20,24 @@ export class InvalidKeyFormatError extends ZKnightError {
   }
 }
 
+/**
+ * The exposure a request asked for cannot be met. `sent` is false when the model does not offer the level: the request
+ * never left this machine. It is true when an answer came back without saying the level was applied. The gateway's own
+ * refusal is a `BadRequestError` with the same `code`.
+ */
+export class ExposureUnavailableError extends ZKnightError {
+  override name = "ExposureUnavailableError";
+  readonly code = "exposure_unavailable";
+  /** The model that was asked for, when the request names one. */
+  readonly model: string | null;
+  readonly sent: boolean;
+  constructor(message: string, details: { model: string | null; sent: boolean }) {
+    super(message);
+    this.model = details.model;
+    this.sent = details.sent;
+  }
+}
+
 export type ErrorBody = { message?: string; type?: string; code?: string; param?: string | null };
 
 /** The gateway answered with an error. Subclasses name the common statuses. */
