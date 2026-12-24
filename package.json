@@ -1,6 +1,6 @@
 {
   "name": "zknight",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "ZKnight command line: sign in from the terminal, manage API keys, buy unlinkable credit tokens and run a local proxy that redacts requests and sends them through an Oblivious HTTP relay.",
   "license": "MIT",
   "type": "module",
@@ -42,7 +42,7 @@
     "prepublishOnly": "npm run check"
   },
   "dependencies": {
-    "zknight-sdk": "0.5.0"
+    "zknight-sdk": "0.5.1"
   },
   "devDependencies": {
     "@cloudflare/privacypass-ts": "0.9.0",

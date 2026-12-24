@@ -1,6 +1,6 @@
 {
   "name": "zknight-sdk",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Typed TypeScript client for the ZKnight API, with opt-in redaction on your machine before a request is sent, and an optional path that seals requests through an Oblivious HTTP relay and pays with blind-signature credit tokens.",
   "license": "MIT",
   "type": "module",
