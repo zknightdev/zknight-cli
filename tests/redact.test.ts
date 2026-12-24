@@ -164,6 +164,12 @@ describe("finding secrets", () => {
       fill("legal winner thank "),
       fill("seed phrase: legal winner "),
       fill("mnemonic is "),
+      fill("private key "),
+      fill(`private key 0x${"4c0883a6".repeat(8)} `),
+      fill(`0x${"4c0883a6".repeat(8)} is my private key `),
+      fill(`0x${"4c0883a6".repeat(8)} `),
+      fill("4c0883a6"),
+      fill("5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ "),
     ]) {
       const start = performance.now();
       findSensitive(line);
@@ -257,6 +263,121 @@ describe("wallet recovery phrases", () => {
     const sent = dec(mac.prepare(enc({ model: "m", messages: [{ role: "user", content: `Seed phrase: ${TWELVE}` }] })).body);
     expect(sent).not.toContain("sausage");
     expect(JSON.parse(sent).messages.at(-1).content).toBe("Seed phrase: [REDACTED_SECRET_1]");
+  });
+});
+
+describe("wallet keys", () => {
+  // Published sample keys: the web3.js docs, the Bitcoin wiki, BIP-32 test vector 1 and the first Hardhat accounts. The
+  // long base58 value is made up.
+  const HEX = "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+  const ACCOUNTS = ["0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80", "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"];
+  const WIF = "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ";
+  const WIF_SHORT = "KwdMAjGmerYanjeui5SHS7JkmpZvVipYvB2LJGU1ZxJwYvP98617";
+  const XPRV = "xprv9s21ZrQH143K3QTDL4LXw2F7HEK3wJUD2nW2nRk4stbPy6cq3jPPqjiChkVvvNKmPGJxWUtg6LnF5kejMRNNU3TGtRBeJgk33yuGBxrMPHi";
+  const BASE58_64 = "2AbCdEfGhJkMnPqRsTuVwXyZ3aBcDeFgHiJ4kLmNoPqRsTuVwXyZ5AbCdEfGhJkMnPqRsTuVwXyZ6aBcDeFg";
+  const keys = (text: string) => found(text).filter(f => f.label === "private key").map(f => f.text);
+
+  it("finds a key in a sentence that says what it is", () => {
+    const wallet = `0x${HEX}`;
+    for (const text of [
+      `my wallet private key is ${wallet} can you check it`,
+      `here is my wallet key ${wallet}, what is the address?`,
+      `My private key ${wallet}`,
+      `The private key for this address is ${wallet}.`,
+      `private key for my wallet ${wallet}`,
+      `Private key of 0x2c7536E3605D9C16a7a3D7b1898e529396a65c23 is ${wallet}`,
+      `import this privkey: ${wallet} into MetaMask`,
+      `I lost access. This is my private key:\n${wallet}\nPlease help`,
+      `This is my private key.\n\n\`${wallet}\``,
+      `| Private key | ${wallet} |`,
+      `the key to my wallet is "${wallet}"`,
+      `my key is ${wallet}`,
+      `cast wallet import with private-key ${wallet} now`,
+      `wallet secret ${wallet}`,
+      `${wallet} is my private key`,
+      `${wallet} (private key)`,
+      `${wallet} <- metamask private key`,
+      `Is ${wallet} a safe private key?`,
+      `Is this private key valid? ${wallet}`,
+    ]) expect(keys(text), text).toEqual([wallet]);
+    expect(keys(`my private key is ${HEX} please import it`)).toEqual([HEX]);
+    expect(keys(`MY PRIVATE KEY IS ${HEX.toUpperCase()}`)).toEqual([HEX.toUpperCase()]);
+    expect(keys(`my solana private key is ${BASE58_64}`)).toEqual([BASE58_64]);
+    expect(keys(`Keypair.fromSecretKey(bs58.decode("${BASE58_64}"))`)).toEqual([BASE58_64]);
+  });
+
+  it("finds a key in code, commands and tables", () => {
+    const wallet = `0x${HEX}`;
+    const address = "0x2c7536E3605D9C16a7a3D7b1898e529396a65c23";
+    for (const text of [
+      `const wallet = new ethers.Wallet("${wallet}", provider);`,
+      `const account = privateKeyToAccount('${wallet}')`,
+      `acct = Account.from_key("${wallet}")`,
+      `vm.startBroadcast(${wallet});`,
+      `const deployerPrivateKey =\n  "${wallet}";`,
+      `robinhood: { url: RPC_URL, accounts: ["${wallet}"] }`,
+      `cast wallet address ${wallet}`,
+      `export PK=${wallet}`,
+      `Address:     ${address}\nPrivate key for it: ${wallet}`,
+      `address,private_key\n${address},${wallet}`,
+      `| Address | Private Key |\n|---|---|\n| ${address} | ${wallet} |`,
+    ]) expect(keys(text), text).toEqual([wallet]);
+  });
+
+  it("finds every key of a list", () => {
+    expect(keys(`Private Keys\n==================\n\n(0) ${ACCOUNTS[0]}\n(1) ${ACCOUNTS[1]}\n`)).toEqual(ACCOUNTS);
+    expect(keys(`my private keys are ${ACCOUNTS[0]} and ${ACCOUNTS[1]}.`)).toEqual(ACCOUNTS);
+    expect(keys(`private keys: ["${ACCOUNTS[0]}", "${ACCOUNTS[1]}"]`)).toEqual(ACCOUNTS);
+  });
+
+  it("finds keys in wallet export formats without a word about them", () => {
+    for (const key of [WIF, WIF_SHORT, XPRV]) expect(keys(`use ${key} to sign`), key).toEqual([key]);
+    expect(keys(`${WIF.slice(0, -1)}`)).toEqual([]);
+    expect(keys(XPRV.replace("xprv", "xpub"))).toEqual([]);
+  });
+
+  it("leaves hashes, addresses and public keys alone", () => {
+    const hash = `0x${HEX}`;
+    for (const text of [
+      `look at transaction ${hash}`,
+      `sha256 ${HEX}  app.tar.gz`,
+      `use ${hash} as the salt`,
+      `I signed transaction ${hash} with my private key`,
+      `my private key signed tx ${hash}`,
+      `the private key signs the message hash ${hash}`,
+      `private key hash is ${hash}`,
+      `The private key stays secret, its public key is ${hash}`,
+      `the private key for ${hash} is in the vault`,
+      `the private key of address ${hash} is lost`,
+      `Never share your private key. The block is ${hash}`,
+      `Never share your private key. See ${hash}`,
+      `sent with my private key, see https://robin.etherscan.io/tx/${hash}`,
+      `// the private key\nbytes32 constant ROOT = ${hash};`,
+      `vm.sign(privateKey, ${hash})`,
+      `const pk=t(3);const x=BigInt("${hash}")`,
+      `${hash} is the hash of my private key`,
+      `${hash} was signed by my private key`,
+      `${hash} is not a private key`,
+      `my private key is 0x${"0".repeat(64)}`,
+      `my private key is safe. ${hash}`,
+      `encrypted with my private key, output ${hash}`,
+      `-----BEGIN DATA-----\nprivate key/${HEX}/`,
+      `the private key for 0x2c7536E3605D9C16a7a3D7b1898e529396a65c23 is in the vault`,
+    ]) expect(keys(text), text).toEqual([]);
+    // Only the key of a sentence that also holds a hash.
+    expect(keys(`my private key is ${ACCOUNTS[0]} and the tx hash is ${hash}`)).toEqual([ACCOUNTS[0]]);
+    expect(keys(`tx ${hash} used private key ${ACCOUNTS[0]}`)).toEqual([ACCOUNTS[0]]);
+  });
+
+  it("hides two secrets that run into each other as one", () => {
+    const text = `my private key is ${HEX}legal winner thank year wave sausage worth useful legal winner thank yellow`;
+    expect(found(text).map(f => f.text)).toEqual([text.slice("my private key is ".length)]);
+  });
+
+  it("sends a placeholder and puts the key back", () => {
+    const prepared = mac.prepare(enc({ model: "m", messages: [{ role: "user", content: `my private key is 0x${HEX}, what is its address?` }] }));
+    expect(JSON.parse(dec(prepared.body)).messages.at(-1).content).toBe("my private key is [REDACTED_SECRET_1], what is its address?");
+    expect(prepared.redacted.map(r => `${r.placeholder} ${r.label}`)).toEqual(["[REDACTED_SECRET_1] private key"]);
   });
 });
 

@@ -4,9 +4,10 @@
  *
  * Found by pattern: API keys and tokens in the formats their providers publish, private key blocks, JWTs, the value
  * of an assignment whose name says it is a key, secret, token or password, passwords in URLs and Authorization
- * headers, wallet recovery phrases (12 or more words of the
- * English BIP-39 list), email addresses, public IPv4 addresses, payment card numbers that pass the Luhn check and start with a
- * known issuer prefix, and IBANs that pass the ISO 13616 mod 97 check at their country's length. Words the caller
+ * headers, wallet recovery phrases (12 or more words of the English BIP-39 list), wallet private keys (in an export
+ * format, or where the text says that a key is one), email addresses, public IPv4 addresses, payment card numbers that
+ * pass the Luhn check and start with a known issuer prefix, and IBANs that pass the ISO 13616 mod 97 check at their
+ * country's length. Words the caller
  * lists are found as written. Nothing else is: a name nobody listed, a street address, a phone number or a secret in a
  * form these patterns do not know goes through as written.
  */
@@ -61,6 +62,16 @@ const KEY_OF = /(?:^|[^A-Za-z0-9_])(?:api|private|secret|access|auth|signing|enc
 const namesSecret = (name: string, text: string, at: number) =>
   sensitiveName(name) || (/^key$/i.test(name) && KEY_OF.test(text.slice(Math.max(0, at - 12), at)));
 
+const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** Whether base58 text is a Bitcoin private key in wallet import format: 0x80, 32 bytes, 01 when compressed, a checksum. */
+function bitcoinKey(text: string): boolean {
+  let value = 0n;
+  for (const char of text) value = value * 58n + BigInt(BASE58.indexOf(char));
+  const hex = value.toString(16);
+  return hex.startsWith("80") && (hex.length === 74 || (hex.length === 76 && hex.slice(66, 68) === "01"));
+}
+
 /** A token with a fixed prefix, standing on its own. */
 const token = (label: string, body: string, accept: Detector["accept"] = value => realValue(value) && /\d/.test(value)): Detector => ({
   label,
@@ -111,6 +122,14 @@ const DETECTORS: Detector[] = [
     pattern: /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----/dg,
     accept: value => /[A-Za-z0-9+/=]{64,}/.test(value.replace(/\\n|\\r|\s/g, "")),
   },
+  {
+    label: "private key",
+    kind: "secret",
+    pattern: /(?<![A-Za-z0-9_])(?:5[HJK][1-9A-HJ-NP-Za-km-z]{49}|[KL][1-9A-HJ-NP-Za-km-z]{51})(?![A-Za-z0-9_])/dg,
+    accept: value => bitcoinKey(value),
+  },
+  token("private key", "[xyztuvYZUV]prv[1-9A-HJ-NP-Za-km-z]{107,108}"),
+  token("private key", "suiprivkey1[02-9ac-hj-np-z]{59}"),
   {
     label: "Authorization header",
     kind: "secret",
@@ -280,6 +299,87 @@ function findPhrases(text: string, out: Finding[]) {
     let [from, to] = spans[at++]!;
     while (at < spans.length && spans[at]![0] <= to) to = Math.max(to, spans[at++]![1]);
     out.push({ start: from, end: to, kind: "secret", label: "recovery phrase" });
+  }
+}
+
+// Wallet private keys.
+
+/** A run as long as a private key: 64 hex digits, or the base58 and base32 forms other chains use. Not a part of base64. */
+const KEY_RUN = /(?<![A-Za-z0-9_+/])[A-Za-z0-9]{50,130}(?![A-Za-z0-9_+/])/g;
+const KEY_NAME =
+  "(?:(?:private|secret)[ _-]?keys?|(?<![a-z0-9])(?:(?:priv|prv|signing|signer|deployer|spending|wallet|metamask|phantom|eth(?:ereum)?|evm|sol(?:ana)?|btc|bitcoin)[ _-]?keys?" +
+  "|(?:wallet|account)[ _-]secret|my[ _-]key|pk|keys?[ ]+(?:to|for|of)[ ]+(?:(?:my|the|our|this)[ ]+)?(?:[a-z]+[ ]+)?wallet))(?![a-z0-9])";
+const KEY_NAMES = new RegExp(KEY_NAME, "gi");
+/** Text right behind a key that says what it is: `... is my private key`, `... (private key)`, `... <- wallet key`. */
+const KEY_NAMED_AFTER = new RegExp(
+  "^[\"'`]?[ \\t]*(?:(?:\\(|=|<?-+|\u2190)[ \\t]*|(?=(?:is|was|as|an?|this is|that is|that's|it's|it is)[ \\t]))" +
+  "(?:(?:is|was|as|this|that|that's|it|it's|an?|my|the|our|old|new|main|valid|safe|real|raw|test|dev|hot|burner|backup|account|wallet|metamask|phantom|eth|ethereum|solana|bitcoin)(?:'s)?[ \\t]+){0,5}" +
+  KEY_NAME, "i");
+/** Code and commands whose first value is a private key: `new Wallet("..."`, `privateKeyToAccount("..."`, a Hardhat network. */
+const KEY_TAKEN = /(?:\bnew\s+(?:\w+\.)*(?:Wallet|SigningKey)|(?:private_?key|secret_?key|from_?key|fromSecp256k1|startBroadcast|rememberKey|vm\.(?:addr|sign))\w*)\(\s*(?:\*\s*)?(?:[\w.]+\(\s*)?["'`]?$|\baccounts["']?\s*:\s*\[\s*["'`]?$|\bcast\s+wallet\s+address\s+["']?$/i;
+
+/** Words for long values that are no secret. Between a key's name and a value, they say the value is one of those. */
+const PUBLIC_VALUE = /\b(?:tx(?:n|id|hash)?|transactions?|hash(?:e[sd])?|blocks?|public|pub(?:key)?s?|sign(?:s|ed|atures?)?|sig|digest|checksum|sha-?\d*|keccak\w*|commit\w*|root|salt|nonce|topic|slot|proof|nullifier|leaf|message|msg|payload|calldata|bytes32|outputs?|results?)\b|:\/\//i;
+/** What a key belongs to. Its name may stand between the key's name and the key: `private key of this address is ...`. */
+const KEY_OWNER = /\b(?:addr(?:ess)?|accounts?|contract|id)\b/i;
+const OWNED_BY = /^[ \t]*(?:for|of|to|from|behind|on)\b/i;
+const EQUALS = /(?:\b(?:is|are|was)|[:=|>\u2192])[\s"'`([{*]*$/i;
+/** A value behind `for` or `in` is what the key is for, or where it is. */
+const NOT_THE_KEY = /\b(?:for|of|to|from|behind|at|in|on|by|with|see|via)\s+(?:(?:my|the|this|our|your)\s+)?["'`(]*$/i;
+/** A new statement: `my private key is safe and the result is ...`. */
+const NEW_STATEMENT = /\b(?:and|but|so|because|while|then)\b.*\b(?:is|was|are|were|got|gives?|gave|found|saw|see|returns?|returned|prints?|printed)\b/i;
+const EVM_ADDRESS = /\b0x[0-9a-f]{40}\b/gi;
+
+/** Whether the text between a key's name and a value says that the value is the key. */
+function leadsToKey(name: string, between: string): boolean {
+  const gap = between.replace(EVM_ADDRESS, "@");
+  if (!/[a-z]/i.test(gap)) return !(/^[a-z_-]+$/i.test(name) && /^[ \t]*[,)]/.test(gap));
+  // Another statement of code.
+  if (/[;{}]/.test(gap)) return false;
+  const owned = OWNED_BY.test(gap);
+  const stop = gap.search(/[.!?](?:\s|$)/);
+  // After a full stop only where the key is all that follows, as in `Is this private key valid? 0x...`.
+  if (stop >= 0 && (!(owned || gap.charAt(stop) === "?") || /[a-z]/i.test(gap.slice(stop)))) return false;
+  const line = gap.indexOf("\n");
+  if (line >= 0 && /[a-z]/i.test(gap.slice(line))) return false;
+  if (PUBLIC_VALUE.test(gap) || NOT_THE_KEY.test(gap)) return false;
+  if (KEY_OWNER.test(gap)) return owned && EQUALS.test(gap);
+  return owned || !NEW_STATEMENT.test(gap);
+}
+
+/** Hex of 32 or 64 bytes, or letters and digits of another alphabet. Not a number in 32 bytes, or a public key's length. */
+function keyShaped(run: string): boolean {
+  const digits = run.replace(/^0x/i, "");
+  if (/^[0-9a-f]+$/i.test(digits)) return (digits.length === 64 || digits.length === 128) && !/^0{40}/.test(digits) && hasLetterAndDigit(digits) && realValue(digits);
+  return digits === run && /[a-z]/i.test(run) && /\d/.test(run) && realValue(run);
+}
+
+/**
+ * Private keys in sentences and code. A key has the shape of a transaction hash, so only the words around it tell them
+ * apart: the name of a key before it with nothing in between that names something else, a name right behind it, or a call
+ * that takes a private key. Keys that follow a found one in a list are found too.
+ */
+function findWalletKeys(text: string, out: Finding[]) {
+  let last = -1;
+  for (const { 0: run, index } of text.matchAll(KEY_RUN)) {
+    if (!keyShaped(run)) continue;
+    const end = index + run.length;
+    const from = Math.max(0, index - 160, last);
+    const before = text.slice(from, index);
+    let found = KEY_TAKEN.test(before) || last === from && /^["'`]?[^a-z]*(?:(?:and|or)\b[^a-z]*)?$/i.test(before.replace(EVM_ADDRESS, "@"));
+    if (!found) {
+      const name = [...before.matchAll(KEY_NAMES)].at(-1);
+      found = name !== undefined && leadsToKey(name[0], before.slice(name.index + name[0].length));
+    }
+    if (!found) {
+      const behind = text.slice(end, end + 120);
+      const name = KEY_NAMED_AFTER.exec(behind)?.[0];
+      // Not where the name leads on to a key of its own: `0x... - private key: 0x...`.
+      found = name !== undefined && !/^[^.\n]{0,30}?[0-9a-f]{20}/i.test(behind.slice(name.length)) && !PUBLIC_VALUE.test(/^[ \t]*\w*/.exec(behind.slice(name.length))![0]);
+    }
+    if (!found) continue;
+    out.push({ start: index, end, kind: "secret", label: "private key" });
+    last = end;
   }
 }
 
@@ -532,6 +632,7 @@ export function findSensitive(text: string, options: FindOptions = {}): Finding[
   if (kinds.has("secret")) {
     findAssignments(text, all);
     findPhrases(text, all);
+    findWalletKeys(text, all);
   }
   if (kinds.has("card")) findCards(text, all);
   if (kinds.has("iban")) findIbans(text, all);
@@ -542,6 +643,8 @@ export function findSensitive(text: string, options: FindOptions = {}): Finding[
   for (const finding of all) {
     const last = kept.at(-1);
     if (!last || finding.start >= last.end) kept.push(finding);
+    // Two secrets that overlap are hidden as one, so no end of the second is left behind.
+    else if (last.kind === "secret" && finding.kind === "secret") last.end = Math.max(last.end, finding.end);
   }
   return kept;
 }
