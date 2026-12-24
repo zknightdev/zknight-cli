@@ -123,13 +123,6 @@ const DETECTORS: Detector[] = [
     accept: (value, match) => sensitiveName(match[1]!) && secretLike(value),
   },
   {
-    label: "secret assignment",
-    kind: "secret",
-    pattern: /(?<![A-Za-z0-9_.\-])([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*[=:][ \t]*([^\s"'`#;,(){}[\]<>$\\|&]{8,})(?=[ \t]*(?:#[^\n]*)?(?:\r?\n|$))/dg,
-    group: 2,
-    accept: (value, match) => sensitiveName(match[1]!) && secretLike(value),
-  },
-  {
     label: "email address",
     kind: "email",
     pattern: /(?<![A-Za-z0-9._%+\-])([A-Za-z0-9._%+\-]+)@((?:[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,})(?![A-Za-z0-9\-]|\.[A-Za-z0-9])/dg,
@@ -142,6 +135,71 @@ const DETECTORS: Detector[] = [
     accept: publicIp,
   },
 ];
+
+// Secret assignments without quotes: `password=...` in a log line, a .env file, a query string or YAML.
+
+/** The name and the sign of an assignment. The value starts where it ends. */
+const ASSIGNMENT = /(?<![A-Za-z0-9_.\-])([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*[=:][ \t]*/g;
+const UNQUOTED = /[^\s"'`#;,(){}[\]<>$\\|&]{8,}/y;
+/** The end of a line, or a comment that runs to it. */
+const LINE_END = /[ \t]*(?:#|\r?\n|$)/y;
+
+/** Dates and times, numbers (`700_000n`), amounts with a unit (`3600seconds`, `32-byte`) and file paths: no secrets. */
+const LOG_FIELD = new RegExp(
+  "^(?:" +
+    "\\d{4}-\\d{2}-\\d{2}(?:[T_]\\d{2}:?\\d{2}\\S*)?" +
+    "|[\\d_]+n" +
+    "|\\d+[-_]?(?:ms|bits?|bytes?|chars?|characters?|digits?|letters?|words?|sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|weeks?|months?|years?)(?:-[a-z]+)*" +
+    "|(?:~|\\.{1,2})?(?:/[A-Z]?[a-z0-9._-]+){2,}/?" +
+  ")$",
+);
+
+/** Digits that belong to a word: `base64`, `Uint8`, `sha256`, `oauth2`, `v2`. */
+const DIGIT_WORD = /base(?:16|32|58|64|85)|sha-?(?:224|256|384|512|[123])|md5|[hrep]s(?:256|384|512)|aes-?(?:128|192|256)|rsa-?(?:2048|4096)|utf-?(?:8|16|32)|int(?:16|32|64|128|256|8)|float(?:32|64)|oauth-?[12]|argon2|pbkdf2|[ex]d?25519|x509|p256|v\d{1,2}/gi;
+
+/** A name in code or a word in prose that holds digits, such as `tokenBase64`, `Uint8Array`, `token_v2` or `password2`. */
+const codeName = (value: string) => /^[A-Za-z_\-]+\d?$/.test(value.replace(DIGIT_WORD, "_"));
+
+/**
+ * A value that ends its line is a secret when it looks like one. With text behind it the line may also be code, prose or
+ * a log with other fields, so more is left alone: dates, amounts and paths everywhere, and names that hold a digit unless
+ * the line is written as a log, a query string or a shell command is (`name=value`, then a space, `&` or `;`).
+ */
+function findAssignments(text: string, out: Finding[]) {
+  ASSIGNMENT.lastIndex = 0;
+  for (let match = ASSIGNMENT.exec(text); match; match = ASSIGNMENT.exec(text)) {
+    // The search goes on inside a value that is no secret: a URL in one may hold `?access_token=...`.
+    if (!sensitiveName(match[1]!)) continue;
+    const start = ASSIGNMENT.lastIndex;
+    UNQUOTED.lastIndex = start;
+    const value = UNQUOTED.exec(text)?.[0];
+    if (!value) continue;
+    const end = start + value.length;
+    LINE_END.lastIndex = end;
+    const found = LINE_END.test(text) ? secretLike(value) && value : beforeMore(value, text, match, end);
+    if (found) {
+      out.push({ start, end: start + found.length, kind: "secret", label: "secret assignment" });
+      ASSIGNMENT.lastIndex = end;
+    } else if (value.length > 2048) {
+      // Not a search inside each part of a very long run, which would take time in step with its length squared.
+      ASSIGNMENT.lastIndex = end;
+    }
+  }
+  ASSIGNMENT.lastIndex = 0;
+}
+
+/** The secret in a value that has more text behind it on its line, or false. */
+function beforeMore(run: string, text: string, match: RegExpExecArray, end: number): string | false {
+  const next = text.charAt(end);
+  if (!/[\s,;&]/.test(next) || run.startsWith("=")) return false;
+  // `https://token:...@host` is a password in a URL, which has its own pattern.
+  if (run.includes("@") && text.startsWith("://", match.index - 3)) return false;
+  // The full stop of a sentence.
+  const value = run.replace(/\.$/, "");
+  if (!secretLike(value) || LOG_FIELD.test(value)) return false;
+  const asLogged = next !== "," && match[0] === `${match[1]}=`;
+  return (asLogged || !codeName(value)) && value;
+}
 
 // Payment card numbers.
 
@@ -389,6 +447,7 @@ export function findSensitive(text: string, options: FindOptions = {}): Finding[
     }
     detector.pattern.lastIndex = 0;
   }
+  if (kinds.has("secret")) findAssignments(text, all);
   if (kinds.has("card")) findCards(text, all);
   if (kinds.has("iban")) findIbans(text, all);
   options.terms?.find(text, all);

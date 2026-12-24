@@ -50,6 +50,89 @@ describe("finding secrets", () => {
     expect(found(`postgres://app:${ENV_VALUE}@db.internal:5432/app`)).toEqual([{ label: "password in a URL", text: ENV_VALUE }]);
   });
 
+  it("finds an unquoted secret in the middle of a line, and only the value", () => {
+    const value = "Zq8vK2mR7xT4wN9bLc3Hj6Yd1Fs5Gp0Q";
+    const texts = (text: string) => found(text).filter(f => f.label === "secret assignment").map(f => f.text);
+    for (const line of [
+      `user=bob password=${value} ip=10.0.0.1`,
+      `2026-12-24 02:13:07 login password: ${value} from 10.0.0.1`,
+      `API_KEY=${value} DEBUG=true node server.js`,
+      `password=${value}\tip=10.0.0.1`,
+      `user=bob, password=${value}, ip=10.0.0.1`,
+      `Server=db;Password=${value};Database=app`,
+      `GET /cb?state=1&access_token=${value}&page=2 200`,
+      `password = ${value} ; next`,
+      `{user: bob, password: ${value}, ip: 10.0.0.1}`,
+      `The password: ${value}. Change it.`,
+    ]) expect(texts(line), line).toEqual([value]);
+    // Passwords people make up, where the line reads as a log or a query string rather than as code.
+    for (const typed of ["Summer2026!", "sunshine7", "p4ssw0rd-L0ng", "ab=cd1234", "correct-horse-9"]) {
+      expect(texts(`user=bob password=${typed} ip=10.0.0.1`), typed).toEqual([typed]);
+    }
+    expect(texts(`password=${value} token=${ENV_VALUE} ok`)).toEqual([value, ENV_VALUE]);
+  });
+
+  it("finds a secret assignment inside the value of another one", () => {
+    const value = "Zq8vK2mR7xT4wN9bLc3Hj6Yd1Fs5Gp0Q";
+    for (const line of [
+      `https://app.acme.io/cb?access_token=${value}`,
+      `https://app.acme.io/cb?access_token=${value}&state=1`,
+      `url=https://app.acme.io/cb?access_token=${value} status=200`,
+      `msg:password=${value} ip=10.0.0.1`,
+      `token: https://app.acme.io/cb?access_token=${value} ok`,
+    ]) expect(found(line), line).toEqual([{ label: "secret assignment", text: value }]);
+    // The password of a URL is found alone, without the host after it.
+    expect(found(`git clone https://token:${value}@git.acme.io/app.git app`)).toEqual([{ label: "password in a URL", text: value }]);
+  });
+
+  it("leaves code, prose and ordinary log fields alone in the middle of a line", () => {
+    for (const line of [
+      "the password: something you remember",
+      "a password: 8-character minimum, with one digit",
+      "the secret: base64-encoded, never logged",
+      "an API key: 32-byte random value",
+      "token = getToken(x)",
+      "token = getToken2(x); next()",
+      "const token = tokenBase64;",
+      "const secret = sha256Digest; // hashed",
+      "connect(user=name, password=password2, token=token_v2, port=1)",
+      "function sign(privateKey: Uint8Array, token: Base64Url) {}",
+      "interface Keys { secretKey: Uint8Array; token: string }",
+      "if (token==expected_v2 && password===stored_v2 ) return;",
+      "const { token: oauth2Token, secret: hs256Secret } = config;",
+      "GET https://app.acme.io/list?page=2&token_type=bearer&sort=asc 200",
+      "https://app.acme.io/reset?token=your-token-1234&next=/home",
+      "user=bob status=200 bytes=51234 trace=4bf92f3577b34da6 path=/v1/chat",
+      "token_expires=2026-12-24T02:13:07Z user=bob",
+      "password_changed_at: 2026-12-24T02:13:07.123+07:00, by: admin",
+      "token_ttl=3600seconds user=bob max_tokens=4096 tokens=1200abcd ok",
+      "GOOGLE_APPLICATION_CREDENTIALS=/home/deploy/keys/app1.json node server.js",
+      "{ tokenReserve: 645_346_924_358n, tokenSupply: 700000000n * 10n }",
+      "PWD=/Users/alice/app2 token=$TOKEN2 password=<password2> secret=[REDACTED_SECRET_1] ok",
+      "password=xxxxxxxx1234 user=bob",
+    ]) expect(found(line), line).toEqual([]);
+  });
+
+  it("takes time in step with the length of a line", () => {
+    const size = 1_000_000;
+    const fill = (piece: string, tail = "") => piece.repeat(Math.ceil(size / piece.length)) + tail;
+    for (const line of [
+      fill("password=Zq8vK2mR7xT4 ip=10.0.0.1 "),
+      fill("a=", "("),
+      fill("token=", "("),
+      fill("token=", " x"),
+      fill(`${"token=".repeat(340)}(`),
+      `password=${fill("a1")}(`,
+      `password${fill(" ")}x`,
+      fill("token=Zq8vK2mR7x # "),
+      fill("token-"),
+    ]) {
+      const start = performance.now();
+      findSensitive(line);
+      expect(performance.now() - start, line.slice(0, 20)).toBeLessThan(1500);
+    }
+  });
+
   it("finds email addresses and public IP addresses", () => {
     expect(found("mail jane.doe+dev@gmail.com or 370266456+jane@users.noreply.github.com")).toEqual([
       { label: "email address", text: "jane.doe+dev@gmail.com" },
