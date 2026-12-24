@@ -4,11 +4,14 @@
  *
  * Found by pattern: API keys and tokens in the formats their providers publish, private key blocks, JWTs, the value
  * of an assignment whose name says it is a key, secret, token or password, passwords in URLs and Authorization
- * headers, email addresses, public IPv4 addresses, payment card numbers that pass the Luhn check and start with a
+ * headers, wallet recovery phrases (12 or more words of the
+ * English BIP-39 list), email addresses, public IPv4 addresses, payment card numbers that pass the Luhn check and start with a
  * known issuer prefix, and IBANs that pass the ISO 13616 mod 97 check at their country's length. Words the caller
  * lists are found as written. Nothing else is: a name nobody listed, a street address, a phone number or a secret in a
  * form these patterns do not know goes through as written.
  */
+
+import { SEED_WORDS } from "./seed-words.js";
 
 /** Kinds found by pattern. */
 export type PatternKind = "secret" | "email" | "ip" | "card" | "iban";
@@ -50,6 +53,13 @@ export function sensitiveName(name: string): boolean {
   if (/tokeniz|tokens|maxtoken|tokencount|tokenlimit|tokentype|tokenusage|tokenurl|tokenendpoint|secretname|secretref|keyid|publickey|keypath|keyfile|passwordfile|secretfile|tokenfile/.test(flat)) return false;
   return /apikey|secret|token|password|passwd|passphrase|pwd|credential|accesskey|privatekey|authkey|signingkey|encryptionkey|sessionkey|masterkey|dsn|connectionstring/.test(flat);
 }
+
+/** The word before `key` in a name written as two words: `API key: ...`, `private key: ...`. */
+const KEY_OF = /(?:^|[^A-Za-z0-9_])(?:api|private|secret|access|auth|signing|encryption|session|master)[ \t]$/i;
+
+/** Whether the assignment whose name starts at `at` says its value is a secret. */
+const namesSecret = (name: string, text: string, at: number) =>
+  sensitiveName(name) || (/^key$/i.test(name) && KEY_OF.test(text.slice(Math.max(0, at - 12), at)));
 
 /** A token with a fixed prefix, standing on its own. */
 const token = (label: string, body: string, accept: Detector["accept"] = value => realValue(value) && /\d/.test(value)): Detector => ({
@@ -120,7 +130,7 @@ const DETECTORS: Detector[] = [
     kind: "secret",
     pattern: /(?<![A-Za-z0-9_.\-])([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*(?:=|:|=>|:=)[ \t]*(["'`])([^"'`\s\\]{8,})\2/dg,
     group: 3,
-    accept: (value, match) => sensitiveName(match[1]!) && secretLike(value),
+    accept: (value, match) => namesSecret(match[1]!, match.input, match.index) && secretLike(value),
   },
   {
     label: "email address",
@@ -138,11 +148,16 @@ const DETECTORS: Detector[] = [
 
 // Secret assignments without quotes: `password=...` in a log line, a .env file, a query string or YAML.
 
-/** The name and the sign of an assignment. The value starts where it ends. */
-const ASSIGNMENT = /(?<![A-Za-z0-9_.\-])([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*[=:][ \t]*/g;
+/**
+ * The name and the sign of an assignment, or a command's option and the space after it (`--password ...`). The value
+ * starts where it ends.
+ */
+const ASSIGNMENT = /(?<![A-Za-z0-9_.\-])(?:(?:--?)?([A-Za-z_][A-Za-z0-9_.\-]*)["']?[ \t]*[=:][ \t]*|--?([A-Za-z][A-Za-z0-9_\-]*)[ \t]+(?!-))/g;
 const UNQUOTED = /[^\s"'`#;,(){}[\]<>$\\|&]{8,}/y;
 /** The end of a line, or a comment that runs to it. */
 const LINE_END = /[ \t]*(?:#|\r?\n|$)/y;
+/** What may stand behind a value on its line. A backslash only where it starts an escaped character, as in JSON. */
+const VALUE_END = /[\s,;&"'`)\]}|>]|\\[nrt"'`]/y;
 
 /** Dates and times, numbers (`700_000n`), amounts with a unit (`3600seconds`, `32-byte`) and file paths: no secrets. */
 const LOG_FIELD = new RegExp(
@@ -155,7 +170,7 @@ const LOG_FIELD = new RegExp(
 );
 
 /** Digits that belong to a word: `base64`, `Uint8`, `sha256`, `oauth2`, `v2`. */
-const DIGIT_WORD = /base(?:16|32|58|64|85)|sha-?(?:224|256|384|512|[123])|md5|[hrep]s(?:256|384|512)|aes-?(?:128|192|256)|rsa-?(?:2048|4096)|utf-?(?:8|16|32)|int(?:16|32|64|128|256|8)|float(?:32|64)|oauth-?[12]|argon2|pbkdf2|[ex]d?25519|x509|p256|v\d{1,2}/gi;
+const DIGIT_WORD = /base(?:16|32|58|64|85)|sha-?(?:224|256|384|512|[123])|md5|secp256k1|bls12-?381|[hrep]s(?:256|384|512)|aes-?(?:128|192|256)|rsa-?(?:2048|4096)|utf-?(?:8|16|32)|int(?:16|32|64|128|256|8)|float(?:32|64)|oauth-?[12]|argon2|pbkdf2|[ex]d?25519|x509|p256|v\d{1,2}/gi;
 
 /** A name in code or a word in prose that holds digits, such as `tokenBase64`, `Uint8Array`, `token_v2` or `password2`. */
 const codeName = (value: string) => /^[A-Za-z_\-]+\d?$/.test(value.replace(DIGIT_WORD, "_"));
@@ -163,20 +178,25 @@ const codeName = (value: string) => /^[A-Za-z_\-]+\d?$/.test(value.replace(DIGIT
 /**
  * A value that ends its line is a secret when it looks like one. With text behind it the line may also be code, prose or
  * a log with other fields, so more is left alone: dates, amounts and paths everywhere, and names that hold a digit unless
- * the line is written as a log, a query string or a shell command is (`name=value`, then a space, `&` or `;`).
+ * the line is written as a log, a query string or a command is (`name=value` or `--name value`, and not a `,` or a closing
+ * bracket behind it, as in the arguments of a call).
  */
 function findAssignments(text: string, out: Finding[]) {
   ASSIGNMENT.lastIndex = 0;
   for (let match = ASSIGNMENT.exec(text); match; match = ASSIGNMENT.exec(text)) {
     // The search goes on inside a value that is no secret: a URL in one may hold `?access_token=...`.
-    if (!sensitiveName(match[1]!)) continue;
-    const start = ASSIGNMENT.lastIndex;
+    const option = text.charAt(match.index) === "-";
+    const name = match[1] ?? match[2]!;
+    if (!namesSecret(name, text, match.index)) continue;
+    let start = ASSIGNMENT.lastIndex;
+    if (option && /["']/.test(text.charAt(start))) start++;
     UNQUOTED.lastIndex = start;
     const value = UNQUOTED.exec(text)?.[0];
     if (!value) continue;
     const end = start + value.length;
     LINE_END.lastIndex = end;
-    const found = LINE_END.test(text) ? secretLike(value) && value : beforeMore(value, text, match, end);
+    const asLogged = match[1] === undefined || match[0].endsWith(`${name}=`);
+    const found = LINE_END.test(text) ? secretLike(value) && value : beforeMore(value, text, match.index, end, asLogged);
     if (found) {
       out.push({ start, end: start + found.length, kind: "secret", label: "secret assignment" });
       ASSIGNMENT.lastIndex = end;
@@ -189,16 +209,78 @@ function findAssignments(text: string, out: Finding[]) {
 }
 
 /** The secret in a value that has more text behind it on its line, or false. */
-function beforeMore(run: string, text: string, match: RegExpExecArray, end: number): string | false {
-  const next = text.charAt(end);
-  if (!/[\s,;&]/.test(next) || run.startsWith("=")) return false;
+function beforeMore(run: string, text: string, at: number, end: number, asLogged: boolean): string | false {
+  VALUE_END.lastIndex = end;
+  if (!VALUE_END.test(text) || run.startsWith("=")) return false;
   // `https://token:...@host` is a password in a URL, which has its own pattern.
-  if (run.includes("@") && text.startsWith("://", match.index - 3)) return false;
+  if (run.includes("@") && text.startsWith("://", at - 3)) return false;
   // The full stop of a sentence.
   const value = run.replace(/\.$/, "");
   if (!secretLike(value) || LOG_FIELD.test(value)) return false;
-  const asLogged = next !== "," && match[0] === `${match[1]}=`;
-  return (asLogged || !codeName(value)) && value;
+  return ((asLogged && !/[,)\]}]/.test(text.charAt(end))) || !codeName(value)) && value;
+}
+
+// Wallet recovery phrases.
+
+/** The numbers of words a recovery phrase has. */
+const PHRASE_LENGTHS = [24, 21, 18, 15, 12];
+/** Between two words of a phrase: spaces, a line break or a comma, with quotes, a list number or a bullet around it. */
+const PHRASE_GAP = /^["'`]?(?:\s*,\s*|\s+)(?:\d{1,2}[.):]?\s+|\d{1,2}[.):]|[-*]\s+)?["'`]?$/;
+/** Text that says a phrase follows, and up to 24 words after it. */
+const NAMED_PHRASE = /(?:(?:seed|recovery|backup)[ _-]?(?:phrase|words)|mnemonic)(?:[ _-]?phrase)?["']?[ \t]*(?:[:=]|is\b:?)\s*["'`]?([A-Za-z]{2,10}(?:[ \t,]+[A-Za-z]{2,10}){11,23})(?![A-Za-z])/dgi;
+
+const inSeedList = (word: string) => word.length >= 3 && word.length <= 8 && SEED_WORDS.has(word.toLowerCase());
+
+/** Whether a run of words from the list is a phrase rather than part of a list of words. */
+function phraseLike(words: string[], listed: boolean): boolean {
+  if (words.length < 12 || (listed && !PHRASE_LENGTHS.includes(words.length))) return false;
+  // One word over and over is filler, and words in alphabetical order are a dictionary.
+  return words.some((word, at) => at > 1 && word !== words[1]) && !words.every((word, at) => at === 0 || word > words[at - 1]!);
+}
+
+/**
+ * Runs of 12 or more words that are all in the list: prose breaks a run within a few words, since the list has no `the`,
+ * `a`, `is`, `of` or `to`. The checksum is not checked, so a phrase with two words swapped is found too. A phrase with
+ * words outside the list, such as a misspelled one, is found where the text says what it is.
+ */
+function findPhrases(text: string, out: Finding[]) {
+  const spans: [start: number, end: number][] = [];
+  let words: string[] = [];
+  let start = 0, end = 0, listed = false;
+  const close = () => {
+    if (phraseLike(words, listed)) spans.push([start, end]);
+    words = [];
+    listed = false;
+  };
+  for (const { 0: word, index } of text.matchAll(/[A-Za-z]+/g)) {
+    if (!inSeedList(word)) {
+      if (words.length) close();
+      continue;
+    }
+    if (words.length) {
+      const gap = index - end > 40 ? "" : text.slice(end, index);
+      if (!PHRASE_GAP.test(gap)) close();
+      else if (/[,"'`]/.test(gap)) listed = true;
+    }
+    if (!words.length) start = index;
+    words.push(word.toLowerCase());
+    end = index + word.length;
+  }
+  close();
+  for (const match of text.matchAll(NAMED_PHRASE)) {
+    const [from] = match.indices![1]!;
+    const named = [...match[1]!.matchAll(/[A-Za-z]+/g)];
+    const known = named.map(({ 0: word }) => inSeedList(word));
+    const length = PHRASE_LENGTHS.find(count => count <= named.length && known.slice(0, count).filter(Boolean).length * 3 >= count * 2);
+    if (length) spans.push([from, from + named[length - 1]!.index + named[length - 1]![0].length]);
+  }
+  // A phrase on two lines with a misspelled word is found once by each way, in part: both parts are hidden.
+  spans.sort((a, b) => a[0] - b[0]);
+  for (let at = 0; at < spans.length;) {
+    let [from, to] = spans[at++]!;
+    while (at < spans.length && spans[at]![0] <= to) to = Math.max(to, spans[at++]![1]);
+    out.push({ start: from, end: to, kind: "secret", label: "recovery phrase" });
+  }
 }
 
 // Payment card numbers.
@@ -447,7 +529,10 @@ export function findSensitive(text: string, options: FindOptions = {}): Finding[
     }
     detector.pattern.lastIndex = 0;
   }
-  if (kinds.has("secret")) findAssignments(text, all);
+  if (kinds.has("secret")) {
+    findAssignments(text, all);
+    findPhrases(text, all);
+  }
   if (kinds.has("card")) findCards(text, all);
   if (kinds.has("iban")) findIbans(text, all);
   options.terms?.find(text, all);

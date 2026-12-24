@@ -207,7 +207,7 @@ function scrubLines(scrub: Scrubber): string[] {
     : ["Nothing on this machine to replace."];
   const terms = scrub.terms.length ? `, and ${scrub.terms.length} listed term${scrub.terms.length === 1 ? "" : "s"}` : "";
   lines.push(scrub.redact
-    ? `Redacted per request and put back in answers: API keys and tokens, private keys, passwords, email addresses, public IP addresses, card numbers, IBANs${terms} (--no-redact turns this off).`
+    ? `Redacted per request and put back in answers: API keys and tokens, private keys, recovery phrases, passwords, email addresses, public IP addresses, card numbers, IBANs${terms} (--no-redact turns this off).`
     : "Redaction is off (--no-redact): secrets, email addresses, IP addresses, card numbers and IBANs go as written.");
   lines.push("Removed: metadata.user_id, user, safety_identifier.");
   return lines;

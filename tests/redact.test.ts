@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { REDACTION_NOTE, describeCounts, findSensitive } from "zknight-sdk/redact";
+import { SEED_WORDS } from "../sdk/src/redact/seed-words.js";
 import { Scrubber, parseTerms } from "../src/scrub.js";
 
 // Made-up values, assembled here so no file holds anything shaped like a live credential.
@@ -85,6 +87,30 @@ describe("finding secrets", () => {
     expect(found(`git clone https://token:${value}@git.acme.io/app.git app`)).toEqual([{ label: "password in a URL", text: value }]);
   });
 
+  it("finds an unquoted secret right before a closing quote or bracket, and one given to a command", () => {
+    const value = "Zq8vK2mR7xT4wN9bLc3Hj6Yd1Fs5Gp0Q";
+    for (const line of [
+      `{"level":"info","msg":"login user=bob password=${value}"}`,
+      `curl "https://app.acme.io/v1?api_key=${value}"`,
+      `curl -H 'X-Api-Key: ${value}' https://app.acme.io`,
+      `(password=${value})`,
+      `{user: bob, password: ${value}}`,
+      `[token=${value}]`,
+      `<https://app.acme.io/cb?token=${value}>`,
+      `user=bob|password=${value}|ip=10.0.0.1`,
+      `"DB_PASSWORD=${value}\\nDEBUG=true"`,
+      `-DB_PASSWORD=${value}`,
+      `mysql --password=${value} app`,
+      `deploy --api-key ${value} --force`,
+      `deploy --token "${value}" --force`,
+      `deploy --token='${value}'`,
+      `API key: ${value} for the shop`,
+      `"secret key": "${value}"`,
+    ]) expect(found(line), line).toEqual([{ label: "secret assignment", text: value }]);
+    const wallet = `0x${"a1b2c3d4".repeat(8)}`;
+    expect(found(`my private key: ${wallet}, please check`)).toEqual([{ label: "secret assignment", text: wallet }]);
+  });
+
   it("leaves code, prose and ordinary log fields alone in the middle of a line", () => {
     for (const line of [
       "the password: something you remember",
@@ -110,6 +136,14 @@ describe("finding secrets", () => {
       "{ tokenReserve: 645_346_924_358n, tokenSupply: 700000000n * 10n }",
       "PWD=/Users/alice/app2 token=$TOKEN2 password=<password2> secret=[REDACTED_SECRET_1] ok",
       "password=xxxxxxxx1234 user=bob",
+      "connect(name, password=password2)",
+      "sign({ token: tokenV2 })",
+      "f(token: Base58EncodedString)",
+      "'token=' + token2 + 'x'",
+      "deploy --token-type bearer12 --max-tokens 4096abcd --token $TOKEN2",
+      "deploy --password --force2now",
+      "the private key: secp256k1 scalar, the public key: 04a1b2c3d4e5 point",
+      "key: 550e8400a1b2 user=bob",
     ]) expect(found(line), line).toEqual([]);
   });
 
@@ -126,6 +160,10 @@ describe("finding secrets", () => {
       `password${fill(" ")}x`,
       fill("token=Zq8vK2mR7x # "),
       fill("token-"),
+      fill("--token "),
+      fill("legal winner thank "),
+      fill("seed phrase: legal winner "),
+      fill("mnemonic is "),
     ]) {
       const start = performance.now();
       findSensitive(line);
@@ -162,6 +200,63 @@ describe("finding secrets", () => {
       "[REDACTED_SECRET_1] and -----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----",
     ].join("\n");
     expect(found(text)).toEqual([]);
+  });
+});
+
+describe("wallet recovery phrases", () => {
+  // Published BIP-39 test vectors.
+  const TWELVE = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+  const TWENTY_FOUR = "void come effort suffer camp survey warrior heavy shoot primary clutch crush open amazing screen patrol group space point ten exist slush involve unfold";
+  const phrases = (text: string) => found(text).filter(f => f.label === "recovery phrase").map(f => f.text);
+
+  it("uses the standard English word list", () => {
+    expect(SEED_WORDS.size).toBe(2048);
+    expect(createHash("sha256").update(`${[...SEED_WORDS].join("\n")}\n`).digest("hex")).toBe("2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda");
+  });
+
+  it("finds a phrase in a sentence, a file, a list and capitals", () => {
+    expect(phrases(`My seed phrase is ${TWELVE}. Is it safe?`)).toEqual([TWELVE]);
+    expect(phrases(`I lost access. ${TWENTY_FOUR}`)).toEqual([TWENTY_FOUR]);
+    expect(phrases(`MNEMONIC="${TWELVE}"`)).toEqual([TWELVE]);
+    expect(phrases(`seed: ${TWELVE.toUpperCase()}`)).toEqual([TWELVE.toUpperCase()]);
+    const words = TWELVE.split(" ");
+    const lines = words.map((word, at) => `${at + 1}. ${word}`).join("\n");
+    expect(phrases(`Recovery phrase:\n${lines}\nDone.`)).toEqual([lines.slice(3)]);
+    expect(phrases(words.join(", "))).toEqual([words.join(", ")]);
+    expect(phrases(words.join("\n"))).toEqual([words.join("\n")]);
+    expect(phrases(`const words = ${JSON.stringify(words)};`)).toEqual([JSON.stringify(words).slice(2, -2)]);
+    // The phrases every wallet's tests use are hidden too: they come back in the answer.
+    expect(phrases(`${"abandon ".repeat(11)}about`)).toEqual([`${"abandon ".repeat(11)}about`]);
+  });
+
+  it("finds a phrase with misspelled or unknown words when the text says what it is", () => {
+    const misspelled = TWELVE.replace("sausage", "sausge").replace("useful", "usefull");
+    expect(phrases(`Seed phrase: ${misspelled}`)).toEqual([misspelled]);
+    expect(phrases(`my recovery phrase is "${misspelled}", what now?`)).toEqual([misspelled]);
+    expect(phrases(`mnemonic: ${misspelled}\nplease help me get into my account again today, thanks`)).toEqual([misspelled]);
+    expect(phrases(misspelled)).toEqual([]);
+    const twoLines = `${TWENTY_FOUR.replace("come", "comme").replace("open amazing", "open\namazing")}`;
+    expect(phrases(`Seed phrase: ${twoLines}`)).toEqual([twoLines]);
+  });
+
+  it("leaves prose, word lists and short runs alone", () => {
+    for (const text of [
+      TWELVE.split(" ").slice(0, 11).join(" "),
+      "Seed phrase: never share it with anyone, and do not type it into a website that asks you for it, because they can take it all.",
+      "A recovery phrase is a list of twelve words that a wallet makes for you when you first open it, so write it down.",
+      "Mnemonic: the words are drawn from a fixed list of 2048 words and the last one holds a checksum of the others in it.",
+      [...SEED_WORDS].slice(100, 160).join("\n"),
+      JSON.stringify([...SEED_WORDS].slice(100, 124)),
+      "test ".repeat(30),
+      `A very ${"long ".repeat(12)}line`,
+      'const kinds = ["type", "name", "code", "image", "item", "key", "label", "like", "link", "list", "original", "raw", "color"];',
+    ]) expect(phrases(text), text.slice(0, 60)).toEqual([]);
+  });
+
+  it("sends a placeholder for the phrase", () => {
+    const sent = dec(mac.prepare(enc({ model: "m", messages: [{ role: "user", content: `Seed phrase: ${TWELVE}` }] })).body);
+    expect(sent).not.toContain("sausage");
+    expect(JSON.parse(sent).messages.at(-1).content).toBe("Seed phrase: [REDACTED_SECRET_1]");
   });
 });
 

@@ -91,7 +91,8 @@ The proxy also looks through each request for secrets, personal details and acco
 | Found | Sent as |
 | --- | --- |
 | API keys and tokens with a known prefix (`sk-`, `ghp_`, `github_pat_`, `glpat-`, `AKIA`, `AIza`, `xoxb-`, `npm_`, `hf_`, `sk_live_`, `zkn_` and others), JWTs and private key blocks | `[REDACTED_SECRET_1]` |
-| The value of an assignment whose name says it is a key, secret, token or password (`API_KEY=...`, `"password": "..."`), and passwords in URLs and `Authorization` headers | `[REDACTED_SECRET_2]` |
+| The value of an assignment whose name says it is a key, secret, token or password (`API_KEY=...`, `"password": "..."`, `--password ...`), on a line of its own or among other fields, and passwords in URLs and `Authorization` headers | `[REDACTED_SECRET_2]` |
+| Wallet recovery phrases: 12 or more words in a row from the standard English list (BIP-39), or a phrase of 12 to 24 words the text calls a seed or recovery phrase when at least two thirds of them are in the list | `[REDACTED_SECRET_3]` |
 | Email addresses | `[REDACTED_EMAIL_1]` |
 | Public IPv4 addresses | `[REDACTED_IP_1]` |
 | Payment card numbers: 13 to 19 digits, plain or in printed groups (spaces, hyphens or dots), that pass the Luhn check and start with a Visa, Mastercard, American Express, Discover, Diners Club, JCB, UnionPay or Mir prefix at a length that network issues | `[REDACTED_CARD_1]` |
@@ -107,7 +108,7 @@ printf 'Acme Corp\nProject Falcon\n' > ~/.config/zknight/terms.txt
 zknight proxy --redact-terms ~/.config/zknight/terms.txt
 ```
 
-Finding is by pattern. A secret in a form it does not know, such as a password in a sentence or a key with no telling prefix or name, goes through as written. Example values (`your-key-here`, `sk-...xxxx`), private addresses (`192.168.x.x`, `10.x.x.x`), example domains (`example.com`) and the test card numbers payment processors publish (`4242 4242 4242 4242`) are left as they are. Card numbers that fail Luhn, timestamps, phone numbers and other long numbers are left too, and so are IBAN-shaped strings that fail the check.
+Finding is by pattern. A secret in a form it does not know, such as a password in a sentence a key with no telling prefix or name, or a recovery phrase in another language, goes through as written. Example values (`your-key-here`, `sk-...xxxx`), private addresses (`192.168.x.x`, `10.x.x.x`), example domains (`example.com`) and the test card numbers payment processors publish (`4242 4242 4242 4242`) are left as they are. Card numbers that fail Luhn, timestamps, phone numbers and other long numbers are left too, and so are IBAN-shaped strings that fail the check.
 
 Nothing else is changed. The proxy finds no names by itself, only the words you list. Street addresses, phone numbers, ID numbers, bank account numbers in other formats, IPv6 addresses, numbers sent as JSON numbers rather than text, your username outside paths (in `ls -l` output), file contents other than what the redaction finds, and how you write still reach the gateway and the model provider. Rewriting a prompt does not reliably hide who wrote it, so the proxy does not try. A file that already contains `/Users/user/...` comes back with your home folder in its place.
 
