@@ -13,6 +13,7 @@ import { API_ORIGIN, apiKey, loadConfig, proxySecret, relayUrl, saveConfig } fro
 import { envLines, exampleFrom, type Listed } from "./env.js";
 import { startProxy } from "./proxy.js";
 import { Scrubber, parseTerms } from "./scrub.js";
+import { checkSite } from "./site.js";
 import { files, home } from "./store.js";
 
 const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
@@ -48,10 +49,14 @@ Usage
                                     print the settings that point a tool at the proxy
   zknight verify [--accept-keys] [--no-direct]
                                     check the relay, the gateway's keys and the wallet
+  zknight site <domain> [--json]    check your own site from this computer: the 18 usual
+                                    ports, 22 files that should be private and the folders
+                                    robots.txt names; a DNS TXT record proves the site is
+                                    yours, and Visor gets only what was found
 
 Options
   --relay <url>                     use another relay (or set ZKNIGHT_RELAY_URL)
-  ZKNIGHT_CONSOLE_URL               use another console for login and keys
+  ZKNIGHT_CONSOLE_URL               use another console for login, keys and site checks
 
 Files live in ${home()} (mode 600). Docs: https://docs.zknight.run
 `;
@@ -423,6 +428,8 @@ async function main(argv: string[]) {
     }
     case "verify":
       return verify(values);
+    case "site":
+      return checkSite(io, sub, { json: Boolean(values.json) });
     default:
       throw new Error(`Unknown command ${command}. Run \`zknight help\`.`);
   }

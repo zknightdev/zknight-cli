@@ -1,7 +1,7 @@
 /**
- * The console's CLI endpoints (app.zknight.run/api/cli): device sign-in (RFC 8628) and key management through the
- * CLI's own session. The session token manages keys with the signed-in person's role, in the one organization the
- * sign-in was approved for; API keys never manage keys.
+ * The console's CLI endpoints (app.zknight.run/api/cli): device sign-in (RFC 8628), and key management and site
+ * checks for Visor through the CLI's own session. The session token manages keys with the signed-in person's role, in
+ * the one organization the sign-in was approved for; API keys never manage keys.
  */
 
 export const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
@@ -65,6 +65,28 @@ export type KeyList = { org: { handle: string; name: string; role: string }; key
 
 export type Rotated = { apiKey: string; overlapSeconds: number; key: ApiKey | null };
 
+/** The console's answer to `zknight site`: whether DNS proves the site is yours, and the Visor chat waiting for it. */
+export type SiteAnswer = {
+  site: string;
+  org: { handle: string; name: string };
+  /** The TXT record that proves the site is yours. */
+  proof: { name: string; value: string };
+  owned: boolean;
+  /** The waiting Visor chat, now leased to this run. Null when the site is not proved yours or no chat waits for it. */
+  job: string | null;
+};
+
+export type FolderState = "listing" | "open" | "password" | "refused" | "moved" | "missing" | "no_answer";
+
+/** All that `zknight site` sends Visor: port numbers, file names and folder names. Never what is in a file, never the address. */
+export type OwnResult = {
+  /** Whether the site answered over https at all. */
+  reached: boolean;
+  ports: { checked: number[]; open: number[] };
+  files: { checked: number; found: { path: string; label: string; keys: number }[] };
+  folders: { listed: number; rows: { path: string; state: FolderState }[] };
+};
+
 const deviceMessages: Record<string, string> = {
   access_denied: "The sign-in was denied in the console. Nothing was created.",
   expired_token: "The code expired before it was approved. Run `zknight login` again.",
@@ -85,6 +107,13 @@ async function bodyOf(response: Response): Promise<Record<string, unknown>> {
 function text(value: unknown, what: string): string {
   if (typeof value !== "string" || !value) throw new ConsoleError(502, "bad_response", `The console's answer has no ${what}.`);
   return value;
+}
+
+/** Text that is printed on the terminal: visible ASCII only, so an answer cannot move the cursor or change colours. */
+function printable(value: unknown, what: string): string {
+  const checked = text(value, what);
+  if (!/^[\x21-\x7e]{1,300}$/.test(checked)) throw new ConsoleError(502, "bad_response", `The console's ${what} is not in the expected form.`);
+  return checked;
 }
 
 const json = { "content-type": "application/json", accept: "application/json" };
@@ -185,5 +214,27 @@ export class ConsoleClient {
 
   async logout(): Promise<void> {
     await this.call("POST", "/logout", {});
+  }
+
+  /** POST /api/cli/site: the console checks the site's TXT record and, when it proves the site yours, leases the waiting Visor chat. */
+  async site(site: string): Promise<SiteAnswer> {
+    const body = await this.call<Record<string, unknown>>("POST", "/site", { site });
+    const proof = (body.proof ?? {}) as Record<string, unknown>;
+    const org = (body.org ?? {}) as Record<string, unknown>;
+    if (typeof body.owned !== "boolean") throw new ConsoleError(502, "bad_response", "The console's answer does not say whether the site is yours.");
+    const job = body.job ?? null;
+    if (job !== null && (typeof job !== "string" || !job)) throw new ConsoleError(502, "bad_response", "The console's job is not in the expected form.");
+    return {
+      site: printable(body.site, "site"),
+      org: { handle: String(org.handle ?? ""), name: String(org.name ?? "") },
+      proof: { name: printable(proof.name, "record name"), value: printable(proof.value, "record value") },
+      owned: body.owned,
+      job: body.owned ? job : null,
+    };
+  }
+
+  /** POST /api/cli/site/result: what the check found, or why it stopped, for the Visor chat that waits. */
+  async siteResult(job: string, body: { result: OwnResult } | { error: string }): Promise<void> {
+    await this.call("POST", "/site/result", { job, ...body });
   }
 }

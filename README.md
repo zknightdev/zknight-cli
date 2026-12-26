@@ -183,6 +183,24 @@ zknight relay https://zknight-relay.<your-subdomain>.workers.dev
 
 Then run `zknight verify`: it fetches the gateway's keys through your relay and directly, and shows whether they match.
 
+## Check your own site
+
+```bash
+zknight site meridian.example
+```
+
+This is for Visor's site tools. It checks a site of yours from this computer, once DNS proves the site is yours:
+
+1. The console looks for a TXT record, `zknight-site=...`, on the site's name or on `_zknight.<name>`. Visor shows it, and so does the command when it is missing. Until the console finds it, the command prints the record to add and stops before anything is sent to the site. DNS can take a few minutes to show a new record.
+2. The CLI looks up the site's addresses. If any of them is not on the public internet (private, loopback, link-local and the like), it stops. Every connection goes to one address, looked up once.
+3. It tries the 18 usual ports (21, 22, 25, 80, 110, 143, 443, 465, 587, 993, 995, 3306, 3389, 5432, 6379, 8080, 8443 and 9200) with a TCP connection, and sends nothing on them.
+4. It asks once for each of 22 files that should never be public, such as `/.git/HEAD`, `/.env`, `/id_rsa` and `/backup.sql`. A file counts as found only when its content looks like the real file, so a "not found" page that answers 200 is not a hit. In a found file it counts the keys and passwords, with the redaction in [`zknight-sdk`](sdk).
+5. It reads `robots.txt` and asks once for each folder it names, up to 25, and says whether the folder lists its files, opens, asks for a password, is refused, redirects or is not there.
+
+Requests go over https, follow no redirects and read at most 64 KB; what they read stays in memory. The command prints what it found. If a Visor chat is waiting for the site, Visor gets the open port numbers, the names of the files found with their counts, and the folder names with what each answered. Not what is in any file, and not the site's address. With no chat waiting, nothing is sent. `--json` prints exactly what Visor gets.
+
+The check runs from your computer, so it shows what your network reaches. A firewall can treat other networks differently.
+
 ## Develop
 
 ```bash
