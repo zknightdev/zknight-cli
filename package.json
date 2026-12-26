@@ -1,6 +1,6 @@
 {
   "name": "zknight",
-  "version": "0.7.1",
+  "version": "0.8.0",
   "description": "ZKnight command line: sign in from the terminal, manage API keys, buy unlinkable credit tokens and run a local proxy that redacts requests and sends them through an Oblivious HTTP relay.",
   "license": "MIT",
   "type": "module",
